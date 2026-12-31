@@ -178,6 +178,7 @@ def run_agent_loop(
     ignore_rules: set[str] | None = None,
     categories: set[str] | None = None,
     progress_callback: Callable[[str], None] | None = None,
+    fallback_offline: bool = False,
 ) -> AuditResult:
     """Run a bounded audit across static, supply-chain, IaC, SAST, and LLM stages."""
     if orchestrate and not offline:
@@ -197,6 +198,7 @@ def run_agent_loop(
             ignore_rules=ignore_rules,
             categories=categories,
             progress_callback=progress_callback,
+            fallback_offline=fallback_offline,
         )
     started_at = time.monotonic()
     repo_tools = RepositoryTools(workspace, timeout_seconds=tool_timeout_seconds)
@@ -216,6 +218,8 @@ def run_agent_loop(
             max_history_commits=max_history_commits,
             changed_since=changed_since,
         )
+        for item in findings.findings:
+            item.setdefault("source", "rule")
         trace.append(
             {
                 "step": 0,
@@ -291,7 +295,47 @@ def run_agent_loop(
 
     llm_started = time.monotonic()
     findings_before_llm = len(findings.findings)
-    client = create_client()
+    try:
+        client = create_client()
+    except LLMError as exc:
+        if not (fallback_offline and run_static_checks):
+            raise
+        reason = redact(str(exc))
+        trace.append({"step": 0, "type": "rule_fallback", "reason": reason[:400]})
+        stages.append(
+            {
+                "name": "llm_audit",
+                "status": "skipped",
+                "duration_ms": 0,
+                "items_checked": 0,
+                "findings_count": 0,
+                "detail": f"Fallback to rule-based results ({reason[:120]}).",
+            }
+        )
+        final_findings, suppressed = filter_against_baseline(findings.findings, baseline_fps or set())
+        score = compute_health_score(final_findings)
+        stages.append(
+            {
+                "name": "verification",
+                "status": "passed",
+                "duration_ms": 0,
+                "items_checked": len(findings.findings),
+                "findings_count": len(final_findings),
+                "detail": f"Score {score['score']}/100 ({score['grade']}); baseline suppressed={suppressed}.",
+            }
+        )
+        return AuditResult(
+            findings=final_findings,
+            trace=trace,
+            completed=True,
+            steps=0,
+            duration_seconds=round(time.monotonic() - started_at, 3),
+            mode="rule_fallback",
+            stages=stages,
+            score=score,
+            scorecard=scorecard,
+            baseline_suppressed=suppressed,
+        )
     try:
         for step in range(1, max_steps + 1):
             steps = step
@@ -413,8 +457,23 @@ def run_agent_loop(
     finally:
         client.close()
 
+    for item in findings.findings[findings_before_llm:]:
+        item.setdefault("source", "llm:single")
     llm_findings = len(findings.findings) - findings_before_llm
-    llm_status = "error" if (not completed and error_message) else ("findings" if llm_findings else "passed")
+    fallback_used = bool(not completed and error_message and fallback_offline and run_static_checks)
+    if fallback_used:
+        trace.append({"step": steps, "type": "rule_fallback", "reason": redact(str(error_message))[:400]})
+        llm_status = "skipped"
+        llm_detail = f"Fallback to rule-based results ({error_message[:120]})."
+        result_completed = True
+        result_error: str | None = None
+        result_mode = "rule_fallback"
+    else:
+        llm_status = "error" if (not completed and error_message) else ("findings" if llm_findings else "passed")
+        llm_detail = error_message or f"Completed in {steps} step(s); tokens={total_input_tokens + total_output_tokens}."
+        result_completed = completed
+        result_error = error_message
+        result_mode = "hybrid" if run_static_checks else "llm"
     stages.append(
         {
             "name": "llm_audit",
@@ -422,7 +481,7 @@ def run_agent_loop(
             "duration_ms": int((time.monotonic() - llm_started) * 1000),
             "items_checked": steps,
             "findings_count": llm_findings,
-            "detail": error_message or f"Completed in {steps} step(s); tokens={total_input_tokens + total_output_tokens}.",
+            "detail": llm_detail,
         }
     )
     final_findings, suppressed = filter_against_baseline(findings.findings, baseline_fps or set())
@@ -430,7 +489,7 @@ def run_agent_loop(
     stages.append(
         {
             "name": "verification",
-            "status": "passed" if completed else "error",
+            "status": "passed" if result_completed else "error",
             "duration_ms": 0,
             "items_checked": len(findings.findings),
             "findings_count": len(final_findings),
@@ -440,13 +499,13 @@ def run_agent_loop(
     return AuditResult(
         findings=final_findings,
         trace=trace,
-        completed=completed,
+        completed=result_completed,
         steps=steps,
-        error=error_message,
+        error=result_error,
         duration_seconds=round(time.monotonic() - started_at, 3),
         input_tokens=total_input_tokens,
         output_tokens=total_output_tokens,
-        mode="hybrid" if run_static_checks else "llm",
+        mode=result_mode,
         stages=stages,
         score=score,
         scorecard=scorecard,

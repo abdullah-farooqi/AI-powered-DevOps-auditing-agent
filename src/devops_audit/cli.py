@@ -90,6 +90,11 @@ def _parser(default_max_steps: int = 25) -> argparse.ArgumentParser:
         help="Shorthand for --mode offline (deterministic static checks only)",
     )
     parser.add_argument(
+        "--fallback-offline",
+        action="store_true",
+        help="Gracefully fall back to verified rule-based results if the LLM stage is unavailable",
+    )
+    parser.add_argument(
         "--no-network-checks",
         action="store_true",
         help="Skip OSV.dev SCA and OpenSSF Scorecard API calls while still allowing Gemini",
@@ -245,6 +250,7 @@ def main(argv: list[str] | None = None) -> int:
             "ignore_rules": ignore_rules or None,
             "categories": raw_categories or None,
             "progress_callback": log_progress,
+            "fallback_offline": args.fallback_offline,
         }
         if args.repo:
             with tempfile.TemporaryDirectory(prefix="devops-audit-") as temporary_root:
@@ -346,6 +352,11 @@ def main(argv: list[str] | None = None) -> int:
                 "Gemini model changed from "
                 f"{event['from_model']} to {event['to_model']}; continuing with the existing audit context."
             )
+    if result.mode == "rule_fallback":
+        print(
+            "Fallback notice: LLM stage unavailable; report uses verified rule-based results.",
+            file=sys.stderr,
+        )
     if not result.completed:
         detail = f" {result.error}" if result.error else ""
         print(f"Audit incomplete; partial report was written.{detail}", file=sys.stderr)

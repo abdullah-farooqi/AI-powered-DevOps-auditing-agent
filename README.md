@@ -78,6 +78,7 @@ devops-audit \
 Target is required via `--repo` (public GitHub HTTPS URL) or `--path` (local directory), along with `--output`. Optional flags:
 - `--format {json,sarif,markdown}` (default: `json`)
 - `--offline` (run deterministic checks only without calling Gemini or network APIs)
+- `--fallback-offline` (gracefully fall back to verified rule-based results with exit `0` when the LLM stage is unavailable or rate-limited)
 - `--no-network-checks` (skip OSV.dev SCA and OpenSSF Scorecard HTTP lookups while still allowing Gemini)
 - `--no-history` / `--history-depth N` (toggle or bound git commit-history secret scanning, default `50`)
 - `--changed-since REF` (PR diff mode: audit only files changed since `REF`)

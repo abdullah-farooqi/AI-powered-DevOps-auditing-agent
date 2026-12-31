@@ -313,14 +313,18 @@ def exceeds_severity_threshold(
     )
 
 
-def _sanitized_findings(findings: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    return [
-        {
+def _sanitized_findings(
+    findings: list[dict[str, Any]], *, include_source: bool = True
+) -> list[dict[str, Any]]:
+    sanitized: list[dict[str, Any]] = []
+    for finding in findings:
+        item = {
             field: redact(value) if isinstance(value, str) else value
             for field, value in finding.items()
+            if include_source or field != "source"
         }
-        for finding in findings
-    ]
+        sanitized.append(item)
+    return sanitized
 
 
 _SCORE_DEDUCTIONS = {"critical": 25, "high": 12, "medium": 5, "low": 2}
@@ -440,6 +444,8 @@ def format_sarif_report(
             "message": {"text": redact(message_text)},
             "partialFingerprints": {"primaryLocationLineHash": finding_fingerprint(finding)},
         }
+        if finding.get("source"):
+            entry["properties"] = {"source": str(finding["source"])}
         file_path = finding.get("file")
         if file_path:
             location: dict[str, Any] = {"artifactLocation": {"uri": file_path}}
@@ -507,6 +513,10 @@ def format_markdown_report(
         f"- **Health Score:** **{computed['score']}/100 ({computed['grade']})**",
         f"- **Mode:** `{mode}` | **Status:** {status_label}{duration_text}",
     ]
+    if mode == "rule_fallback":
+        lines.append(
+            "> **Note:** LLM audit stage was unavailable; this report contains verified rule-based fallback findings."
+        )
     if scorecard and scorecard.get("score") is not None:
         lines.append(f"- **OpenSSF Scorecard:** **{scorecard['score']}/10** (remote posture)")
     lines.extend(
@@ -547,10 +557,12 @@ def format_markdown_report(
             location = f"{item['file']}:{item['line']}"
         elif item.get("file") and item.get("commit"):
             location = f"{item['file']}@{item['commit']}"
+        source_line = [f"- **Source:** `{item['source']}`"] if item.get("source") else []
         lines.extend(
             [
                 f"### [{str(item['severity']).upper()}] {item['rule_id']} — `{location}`",
                 f"- **Category:** `{item['category']}`",
+                *source_line,
                 f"- **Description:** {item['description']}",
                 f"- **Evidence:** {item['evidence']}",
                 f"- **Recommendation:** {item['recommendation']}",
@@ -581,7 +593,10 @@ def write_report(
     output = Path(output_path)
     output.parent.mkdir(parents=True, exist_ok=True)
     if fmt == "json":
-        payload: Any = {"repository": redact(repository), "violations": _sanitized_findings(findings)}
+        payload: Any = {
+            "repository": redact(repository),
+            "violations": _sanitized_findings(findings, include_source=False),
+        }
         serialized = json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
     elif fmt == "sarif":
         payload = format_sarif_report(

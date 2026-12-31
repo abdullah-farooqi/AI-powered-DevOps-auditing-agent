@@ -306,9 +306,10 @@ def _critic_synthesize(
     by_desc: dict[tuple[str | None, str], int] = {}
     duplicates = 0
 
-    candidates = list(recon_findings)
+    candidates: list[dict[str, Any]] = [{**f, "source": f.get("source", "rule")} for f in recon_findings]
     for run in specialist_results:
-        candidates.extend(run["findings"])
+        source_label = f"llm:{run['name']}"
+        candidates.extend({**f, "source": f.get("source", source_label)} for f in run["findings"])
 
     for item in candidates:
         loc_key = (str(item["rule_id"]), item.get("file"), item.get("line"))
@@ -354,6 +355,7 @@ def run_multi_agent_audit(
     ignore_rules: set[str] | None = None,
     categories: set[str] | None = None,
     progress_callback: Callable[[str], None] | None = None,
+    fallback_offline: bool = False,
     specs: tuple[AgentSpec, ...] = SPECIALIST_SPECS,
 ) -> AuditResult:
     """Orchestrate Recon -> Parallel Specialist Agents -> Critic Verification."""
@@ -469,30 +471,57 @@ def run_multi_agent_audit(
     final_findings, suppressed, duplicates, score = _critic_synthesize(
         recon_store.findings, specialist_results, baseline_fps
     )
+    fallback_used = False
+    mode = "multi"
+    completed = all_completed
+    final_error = "; ".join(errors) if errors else None
+    critic_status = "passed" if all_completed else "error"
+    critic_detail = (
+        f"Deduped={duplicates}, baseline_suppressed={suppressed}, "
+        f"score={score['score']}/100 ({score['grade']})."
+    )
+    if not all_completed and fallback_offline:
+        fallback_used = True
+        mode = "rule_fallback"
+        completed = True
+        final_error = None
+        critic_status = "passed"
+        reason = "; ".join(errors) if errors else "LLM specialist stage unavailable."
+        critic_detail += f" Fallback to rule-based results ({reason[:120]})."
+        trace.append(
+            {
+                "agent": "critic",
+                "step": total_steps,
+                "type": "rule_fallback",
+                "reason": redact(reason)[:400],
+            }
+        )
+        if progress_callback:
+            progress_callback(
+                "LLM stage unavailable; fell back gracefully to verified rule-based results."
+            )
+
     stages.append(
         {
             "name": "agent:critic",
-            "status": "passed" if all_completed else "error",
+            "status": critic_status,
             "duration_ms": int((time.monotonic() - critic_started) * 1000),
             "items_checked": len(final_findings) + duplicates + suppressed,
             "findings_count": len(final_findings),
-            "detail": (
-                f"Deduped={duplicates}, baseline_suppressed={suppressed}, "
-                f"score={score['score']}/100 ({score['grade']})."
-            ),
+            "detail": critic_detail,
         }
     )
 
     return AuditResult(
         findings=final_findings,
         trace=trace,
-        completed=all_completed,
+        completed=completed,
         steps=total_steps,
-        error="; ".join(errors) if errors else None,
+        error=final_error,
         duration_seconds=round(time.monotonic() - started_at, 3),
         input_tokens=total_input_tokens,
         output_tokens=total_output_tokens,
-        mode="multi",
+        mode=mode if fallback_used else "multi",
         stages=stages,
         score=score,
         scorecard=scorecard,

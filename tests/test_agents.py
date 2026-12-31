@@ -181,3 +181,77 @@ def test_multi_agent_partial_failure_preserves_healthy_findings(
     assert stage_map["agent:security"]["status"] == "error"
     assert stage_map["agent:quality_test"]["status"] == "findings"
     assert stage_map["agent:supply_chain_ci"]["status"] == "passed"
+
+
+def test_fallback_offline_and_provenance_tags_across_formats(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from devops_audit import cli
+    from devops_audit.report import (
+        format_markdown_report,
+        format_sarif_report,
+        write_report,
+    )
+
+    root = tmp_path / "fallback"
+    root.mkdir()
+    (root / "README.md").write_text("# Fallback\n", encoding="utf-8")
+    (root / ".gitignore").write_text(".env\n", encoding="utf-8")
+    (root / "bad.py").write_text("eval('1')\n", encoding="utf-8")
+
+    # Simulate missing GEMINI_API_KEY in both multi-agent and single-agent modes.
+    def fail_client():
+        raise LLMError("missing key")
+
+    monkeypatch.setattr(llm, "create_client", fail_client)
+    monkeypatch.setattr(agent_loop, "create_client", fail_client)
+    result = agents.run_multi_agent_audit(
+        RepoWorkspace(root),
+        "local:fallback",
+        fallback_offline=True,
+    )
+    assert result.completed is True
+    assert result.mode == "rule_fallback"
+    assert result.error is None
+    assert any(event.get("type") == "rule_fallback" for event in result.trace)
+    assert any(f["rule_id"] == "SEC-020" and f["source"] == "rule" for f in result.findings)
+
+    sarif = format_sarif_report("local:fallback", result.findings)
+    assert sarif["runs"][0]["results"][0]["properties"]["source"] == "rule"
+    md = format_markdown_report("local:fallback", result.findings, mode=result.mode)
+    assert "rule-based fallback" in md
+    assert "**Source:** `rule`" in md
+
+    json_out = tmp_path / "fallback.json"
+    write_report("local:fallback", result.findings, json_out, output_format="json")
+    import json
+
+    payload = json.loads(json_out.read_text(encoding="utf-8"))
+    assert all("source" not in item for item in payload["violations"])
+
+    # CLI exits 0 (not 1) when --fallback-offline is passed without an API key,
+    # and exits 3 when --fail-on threshold is breached by rule-based findings.
+    exit_ok = cli.main(
+        [
+            "--path", str(root),
+            "--mode", "single",
+            "--fallback-offline",
+            "--no-network-checks",
+            "--output", str(tmp_path / "single.json"),
+            "--quiet",
+        ]
+    )
+    assert exit_ok == 0
+
+    exit_gate = cli.main(
+        [
+            "--path", str(root),
+            "--mode", "multi",
+            "--fallback-offline",
+            "--no-network-checks",
+            "--fail-on", "high",
+            "--output", str(tmp_path / "multi.json"),
+            "--quiet",
+        ]
+    )
+    assert exit_gate == 3
