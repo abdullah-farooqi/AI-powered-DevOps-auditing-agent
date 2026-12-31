@@ -1,0 +1,79 @@
+name: "DevOps Repository Audit"
+description: "Run evidence-verified DevOps and security audits (offline static checks or Gemini-assisted) with JSON, SARIF, and Markdown output."
+
+inputs:
+  path:
+    description: "Repository directory to audit"
+    required: false
+    default: "."
+  offline:
+    description: "Run deterministic checks only without calling Gemini"
+    required: false
+    default: "true"
+  format:
+    description: "Output format: json, sarif, or markdown"
+    required: false
+    default: "sarif"
+  output:
+    description: "Output report file path"
+    required: false
+    default: "devops-audit-report.sarif"
+  fail-on:
+    description: "Minimum severity to fail the workflow (critical, high, medium, low)"
+    required: false
+    default: ""
+  ignore-rules:
+    description: "Comma-separated rule IDs to suppress"
+    required: false
+    default: ""
+  categories:
+    description: "Comma-separated categories to include"
+    required: false
+    default: ""
+  gemini-api-key:
+    description: "Gemini API key when offline is false"
+    required: false
+    default: ""
+
+outputs:
+  report-path:
+    description: "Path to the generated audit report"
+    value: ${{ steps.audit.outputs.report_path }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Install DevOps Audit Agent
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+      run: python -m pip install --quiet "$ACTION_PATH"
+
+    - name: Run DevOps Repository Audit
+      id: audit
+      shell: bash
+      env:
+        INPUT_PATH: ${{ inputs.path }}
+        INPUT_OFFLINE: ${{ inputs.offline }}
+        INPUT_FORMAT: ${{ inputs.format }}
+        INPUT_OUTPUT: ${{ inputs.output }}
+        INPUT_FAIL_ON: ${{ inputs.fail-on }}
+        INPUT_IGNORE_RULES: ${{ inputs.ignore-rules }}
+        INPUT_CATEGORIES: ${{ inputs.categories }}
+        GEMINI_API_KEY: ${{ inputs.gemini-api-key }}
+      run: |
+        args=(--path "$INPUT_PATH" --format "$INPUT_FORMAT" --output "$INPUT_OUTPUT")
+        if [ "$INPUT_OFFLINE" = "true" ]; then
+          args+=(--offline)
+        fi
+        if [ -n "$INPUT_FAIL_ON" ]; then
+          args+=(--fail-on "$INPUT_FAIL_ON")
+        fi
+        if [ -n "$INPUT_IGNORE_RULES" ]; then
+          args+=(--ignore-rules "$INPUT_IGNORE_RULES")
+        fi
+        if [ -n "$INPUT_CATEGORIES" ]; then
+          args+=(--categories "$INPUT_CATEGORIES")
+        fi
+        echo "report_path=$INPUT_OUTPUT" >> "$GITHUB_OUTPUT"
+        devops-audit "${args[@]}"

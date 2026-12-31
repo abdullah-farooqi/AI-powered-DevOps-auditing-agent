@@ -1,0 +1,38 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "devops-audit-agent"
+version = "1.0.0"
+description = "Read-only, evidence-verified DevOps and security repository auditing CLI and agent."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "google-genai>=2.32.0",
+    "python-dotenv>=1.0.0",
+    "PyYAML>=6.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "ruff>=0.5.0",
+]
+
+[project.scripts]
+devops-audit = "agent:main"
+
+[tool.setuptools]
+py-modules = [
+    "agent",
+    "agent_loop",
+    "agents",
+    "checks",
+    "llm",
+    "main",
+    "prompts",
+    "report",
+    "scanners",
+    "tools",
+]

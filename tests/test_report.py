@@ -3,7 +3,13 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from report import FindingStore, write_report
+from report import (
+    FindingStore,
+    exceeds_severity_threshold,
+    format_markdown_report,
+    format_sarif_report,
+    write_report,
+)
 from tools import RepoWorkspace
 
 
@@ -147,3 +153,66 @@ def test_lenient_rule_id_and_category_normalization(workspace: RepoWorkspace) ->
     assert store.add(candidate2) == "Finding recorded."
     assert store.findings[0]["rule_id"] == "SEC-001"
     assert store.findings[0]["category"] == "security"
+
+
+def test_rule_and_category_filtering_and_severity_threshold(workspace: RepoWorkspace) -> None:
+    workspace.read_file("app.py")
+    workspace.list_files()
+    store = FindingStore(workspace, ignore_rules={"SEC-001"}, categories={"security"})
+    assert store.add(_finding()) == "Finding ignored by rule filter."
+    assert (
+        store.add(
+            _finding(
+                rule_id="HYG-001",
+                category="repository_hygiene",
+                severity="low",
+                file=None,
+                line=None,
+                snippet=None,
+            )
+        )
+        == "Finding ignored by category filter."
+    )
+    assert store.findings == []
+
+    assert exceeds_severity_threshold([{"severity": "high"}], "medium")
+    assert not exceeds_severity_threshold([{"severity": "medium"}], "high")
+    assert not exceeds_severity_threshold([], "low")
+
+
+def test_sarif_and_markdown_output_redact_secrets(
+    tmp_path: Path, workspace: RepoWorkspace
+) -> None:
+    workspace.read_file("app.py")
+    workspace.list_files()
+    store = FindingStore(workspace)
+    store.add(_finding(description="Exposed ghp_abcdefghijklmnopqrstuvwxyz123456 token."))
+    store.add(
+        _finding(
+            rule_id="HYG-001",
+            category="repository_hygiene",
+            severity="low",
+            file=None,
+            line=None,
+            snippet=None,
+            description="Missing .gitignore.",
+            evidence="No .gitignore at root.",
+            recommendation="Add .gitignore.",
+        )
+    )
+
+    sarif = format_sarif_report("https://github.com/example/repo", store.findings)
+    assert sarif["version"] == "2.1.0"
+    assert len(sarif["runs"][0]["results"]) == 2
+    assert sarif["runs"][0]["results"][0]["level"] == "error"
+    assert sarif["runs"][0]["results"][0]["locations"][0]["physicalLocation"]["region"]["startLine"] == 1
+    assert "locations" not in sarif["runs"][0]["results"][1]
+    assert "ghp_abcdefghijklmnopqrstuvwxyz123456" not in json.dumps(sarif)
+
+    md = format_markdown_report("https://github.com/example/repo", store.findings, mode="offline")
+    assert "| 0 | 1 | 0 | 1 | 2 |" in md
+    assert "ghp_abcdefghijklmnopqrstuvwxyz123456" not in md
+
+    sarif_path = tmp_path / "out.sarif"
+    write_report("https://github.com/example/repo", store.findings, sarif_path, output_format="sarif")
+    assert json.loads(sarif_path.read_text(encoding="utf-8"))["version"] == "2.1.0"

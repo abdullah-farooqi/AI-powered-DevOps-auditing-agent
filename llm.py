@@ -42,6 +42,8 @@ class LLMReply:
     raw: Any
     raw_content: Any
     model_used: str | None = None
+    input_tokens: int = 0
+    output_tokens: int = 0
 
 
 def _positive_int(name: str, default: int, minimum: int = 1) -> int:
@@ -333,10 +335,15 @@ def chat(
                     provider_id=function_call.id,
                 )
             )
+    usage = getattr(response, "usage_metadata", None)
+    input_tokens = int(getattr(usage, "prompt_token_count", 0) or 0)
+    output_tokens = int(getattr(usage, "candidates_token_count", 0) or 0)
     return LLMReply(
         text="\n".join(text_parts),
         tool_calls=tool_calls,
         raw=response,
         raw_content=raw_content,
         model_used=model_used,
+        input_tokens=input_tokens,
+        output_tokens=output_tokens,
     )

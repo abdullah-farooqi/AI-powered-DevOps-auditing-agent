@@ -1,0 +1,28 @@
+services:
+  devops-audit:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: devops-audit-agent:1.0.0
+    environment:
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      LLM_MODEL: ${LLM_MODEL:-gemini-3.6-flash}
+      LLM_FALLBACK_MODELS: ${LLM_FALLBACK_MODELS:-gemini-3.5-flash-lite,gemini-3.1-flash-lite}
+    volumes:
+      - .:/workspace:ro
+      - ./audit-output:/output
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    command:
+      - --path
+      - /workspace
+      - --offline
+      - --format
+      - markdown
+      - --output
+      - /output/report.md

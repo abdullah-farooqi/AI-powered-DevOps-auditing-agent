@@ -5,12 +5,19 @@ from __future__ import annotations
 import json
 import os
 import time
-from dataclasses import dataclass
+from collections.abc import Callable
+from dataclasses import dataclass, field
 from typing import Any
 
+from checks import run_all_stages
 from llm import LLMError, chat, create_client
 from prompts import AUDIT_SYSTEM_PROMPT
-from report import REPORT_TOOL_SCHEMA, FindingStore
+from report import (
+    REPORT_TOOL_SCHEMA,
+    FindingStore,
+    compute_health_score,
+    filter_against_baseline,
+)
 from tools import INSPECTION_TOOL_SCHEMAS, RepositoryTools, RepoWorkspace, redact
 
 FINISH_TOOL_SCHEMA: dict[str, Any] = {
@@ -63,6 +70,14 @@ class AuditResult:
     completed: bool
     steps: int
     error: str | None = None
+    duration_seconds: float = 0.0
+    input_tokens: int = 0
+    output_tokens: int = 0
+    mode: str = "llm"
+    stages: list[dict[str, Any]] = field(default_factory=list)
+    score: dict[str, Any] = field(default_factory=dict)
+    scorecard: dict[str, Any] | None = None
+    baseline_suppressed: int = 0
 
 
 def _completion_gaps(workspace: RepoWorkspace) -> list[str]:
@@ -152,22 +167,118 @@ def run_agent_loop(
     max_steps: int = 25,
     timeout_seconds: int = 600,
     tool_timeout_seconds: int = 30,
+    offline: bool = False,
+    orchestrate: bool = False,
+    run_static_checks: bool = False,
+    online_checks: bool = False,
+    scan_history: bool = True,
+    max_history_commits: int = 50,
+    changed_since: str | None = None,
+    baseline_fps: set[str] | None = None,
+    ignore_rules: set[str] | None = None,
+    categories: set[str] | None = None,
+    progress_callback: Callable[[str], None] | None = None,
 ) -> AuditResult:
-    """Run a bounded audit, letting Gemini decide each next tool call."""
+    """Run a bounded audit across static, supply-chain, IaC, SAST, and LLM stages."""
+    if orchestrate and not offline:
+        from agents import run_multi_agent_audit
+
+        return run_multi_agent_audit(
+            workspace,
+            repository_url,
+            max_steps=max_steps,
+            timeout_seconds=timeout_seconds,
+            tool_timeout_seconds=tool_timeout_seconds,
+            online_checks=online_checks,
+            scan_history=scan_history,
+            max_history_commits=max_history_commits,
+            changed_since=changed_since,
+            baseline_fps=baseline_fps,
+            ignore_rules=ignore_rules,
+            categories=categories,
+            progress_callback=progress_callback,
+        )
+    started_at = time.monotonic()
     repo_tools = RepositoryTools(workspace, timeout_seconds=tool_timeout_seconds)
-    findings = FindingStore(workspace)
-    tool_schemas = [*INSPECTION_TOOL_SCHEMAS, REPORT_TOOL_SCHEMA, FINISH_TOOL_SCHEMA]
-    messages: list[dict[str, Any]] = [
-        {
-            "role": "user",
-            "content": (
-                f"The public repository {repository_url} has been cloned into a read-only "
-                "workspace. Begin the audit by choosing the inspection tool you consider "
-                "most useful."
-            ),
-        }
-    ]
+    findings = FindingStore(workspace, ignore_rules=ignore_rules, categories=categories)
     trace: list[dict[str, Any]] = []
+    static_summary: list[str] = []
+    stages: list[dict[str, Any]] = []
+    scorecard: dict[str, Any] | None = None
+
+    if run_static_checks or offline:
+        static_summary, stages, scorecard = run_all_stages(
+            workspace,
+            findings,
+            repository_url,
+            online_checks=online_checks and not offline,
+            scan_history=scan_history,
+            max_history_commits=max_history_commits,
+            changed_since=changed_since,
+        )
+        trace.append(
+            {
+                "step": 0,
+                "type": "static_pre_scan",
+                "findings_count": len(findings.findings),
+                "findings": static_summary,
+                "stages": stages,
+            }
+        )
+        if progress_callback:
+            progress_callback(
+                f"Static/supply-chain stages recorded {len(findings.findings)} finding(s) across {len(stages)} stage(s)."
+            )
+        if offline:
+            final_findings, suppressed = filter_against_baseline(findings.findings, baseline_fps or set())
+            score = compute_health_score(final_findings)
+            stages.append(
+                {
+                    "name": "llm_audit",
+                    "status": "skipped",
+                    "duration_ms": 0,
+                    "items_checked": 0,
+                    "findings_count": 0,
+                    "detail": "Skipped (--offline).",
+                }
+            )
+            stages.append(
+                {
+                    "name": "verification",
+                    "status": "passed",
+                    "duration_ms": 0,
+                    "items_checked": len(findings.findings),
+                    "findings_count": len(final_findings),
+                    "detail": f"Score {score['score']}/100 ({score['grade']}); baseline suppressed={suppressed}.",
+                }
+            )
+            return AuditResult(
+                findings=final_findings,
+                trace=trace,
+                completed=True,
+                steps=0,
+                duration_seconds=round(time.monotonic() - started_at, 3),
+                mode="offline",
+                stages=stages,
+                score=score,
+                scorecard=scorecard,
+                baseline_suppressed=suppressed,
+            )
+
+    tool_schemas = [*INSPECTION_TOOL_SCHEMAS, REPORT_TOOL_SCHEMA, FINISH_TOOL_SCHEMA]
+    initial_prompt = (
+        f"The public repository {repository_url} has been cloned into a read-only "
+        "workspace. Begin the audit by choosing the inspection tool you consider "
+        "most useful."
+    )
+    if static_summary:
+        initial_prompt += (
+            " Deterministic pre-checks already recorded: "
+            + "; ".join(static_summary[:15])
+            + ". Do not duplicate those; focus on deeper code quality, dependency, "
+            "configuration, testing, and CI/security risks."
+        )
+    messages: list[dict[str, Any]] = [{"role": "user", "content": initial_prompt}]
     deadline = time.monotonic() + timeout_seconds
     active_model = os.getenv("LLM_MODEL", "gemini-3.6-flash").strip() or "gemini-3.6-flash"
     completed = False
@@ -175,7 +286,11 @@ def run_agent_loop(
     no_tool_nudge_sent = False
     finish_nudge_count = 0
     steps = 0
+    total_input_tokens = 0
+    total_output_tokens = 0
 
+    llm_started = time.monotonic()
+    findings_before_llm = len(findings.findings)
     client = create_client()
     try:
         for step in range(1, max_steps + 1):
@@ -205,6 +320,8 @@ def run_agent_loop(
                 )
                 break
 
+            total_input_tokens += reply.input_tokens
+            total_output_tokens += reply.output_tokens
             if reply.model_used and reply.model_used != active_model:
                 trace.append(
                     {
@@ -249,6 +366,8 @@ def run_agent_loop(
 
             should_finish = False
             for call in reply.tool_calls:
+                if progress_callback:
+                    progress_callback(f"[step {step}/{max_steps}] {call.name}")
                 if call.name == "finish_audit":
                     gaps = _completion_gaps(workspace)
                     if gaps and finish_nudge_count < 1 and step < max_steps - 2:
@@ -294,10 +413,42 @@ def run_agent_loop(
     finally:
         client.close()
 
+    llm_findings = len(findings.findings) - findings_before_llm
+    llm_status = "error" if (not completed and error_message) else ("findings" if llm_findings else "passed")
+    stages.append(
+        {
+            "name": "llm_audit",
+            "status": llm_status,
+            "duration_ms": int((time.monotonic() - llm_started) * 1000),
+            "items_checked": steps,
+            "findings_count": llm_findings,
+            "detail": error_message or f"Completed in {steps} step(s); tokens={total_input_tokens + total_output_tokens}.",
+        }
+    )
+    final_findings, suppressed = filter_against_baseline(findings.findings, baseline_fps or set())
+    score = compute_health_score(final_findings)
+    stages.append(
+        {
+            "name": "verification",
+            "status": "passed" if completed else "error",
+            "duration_ms": 0,
+            "items_checked": len(findings.findings),
+            "findings_count": len(final_findings),
+            "detail": f"Score {score['score']}/100 ({score['grade']}); baseline suppressed={suppressed}.",
+        }
+    )
     return AuditResult(
-        findings=findings.findings,
+        findings=final_findings,
         trace=trace,
         completed=completed,
         steps=steps,
         error=error_message,
+        duration_seconds=round(time.monotonic() - started_at, 3),
+        input_tokens=total_input_tokens,
+        output_tokens=total_output_tokens,
+        mode="hybrid" if run_static_checks else "llm",
+        stages=stages,
+        score=score,
+        scorecard=scorecard,
+        baseline_suppressed=suppressed,
     )

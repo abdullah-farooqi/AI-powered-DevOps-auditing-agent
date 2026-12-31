@@ -117,3 +117,49 @@ def test_cli_rejects_trace_report_path_collision(tmp_path: Path) -> None:
             ]
         )
     assert error.value.code == 2
+
+
+def test_cli_offline_local_path_sarif_and_fail_on(tmp_path: Path, insecure_repo: Path) -> None:
+    output = tmp_path / "audit.sarif"
+    exit_code = agent.main(
+        [
+            "--path",
+            str(insecure_repo),
+            "--offline",
+            "--format",
+            "sarif",
+            "--fail-on",
+            "high",
+            "--quiet",
+            "--output",
+            str(output),
+        ]
+    )
+    assert exit_code == 3
+    sarif = json.loads(output.read_text(encoding="utf-8"))
+    assert sarif["version"] == "2.1.0"
+    assert len(sarif["runs"][0]["results"]) >= 3
+
+
+def test_cli_offline_clean_repo_markdown_and_ignore_rules(tmp_path: Path) -> None:
+    repo = tmp_path / "healthy"
+    repo.mkdir()
+    (repo / "README.md").write_text("# Healthy\n", encoding="utf-8")
+    (repo / ".gitignore").write_text(".env\n", encoding="utf-8")
+    output = tmp_path / "report.md"
+    exit_code = agent.main(
+        [
+            "--path",
+            str(repo),
+            "--offline",
+            "--format",
+            "markdown",
+            "--fail-on",
+            "low",
+            "--quiet",
+            "--output",
+            str(output),
+        ]
+    )
+    assert exit_code == 0
+    assert "No violations detected." in output.read_text(encoding="utf-8")

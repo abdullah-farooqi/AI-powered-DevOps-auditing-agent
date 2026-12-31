@@ -213,3 +213,20 @@ def test_fallback_model_continues_with_existing_audit_context(
         for event in result.trace
     )
     assert client.closed
+
+
+def test_offline_loop_skips_llm_client(workspace: RepoWorkspace, monkeypatch) -> None:
+    monkeypatch.setattr(
+        agent_loop,
+        "create_client",
+        lambda: (_ for _ in ()).throw(AssertionError("LLM client should not be created offline")),
+    )
+    result = agent_loop.run_agent_loop(
+        workspace,
+        "local:repo",
+        offline=True,
+    )
+    assert result.completed
+    assert result.mode == "offline"
+    assert result.steps == 0
+    assert result.trace[0]["type"] == "static_pre_scan"

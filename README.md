@@ -5,11 +5,23 @@ A plain-Python agent that inspects a public GitHub repository for defensible Dev
 ## What it does
 
 - Audits repository hygiene, dependencies, code quality, tests, CI, security, configuration, collaboration, and build/release practices.
-- Clones only public HTTPS repositories hosted at `github.com` into a temporary directory.
-- Uses dynamic model-selected tool calls: `list_files`, `read_file`, `search_code`, `git_log`, and `list_workflows`.
+- Supports both **public GitHub URLs** (`--repo`) and **local directories** (`--path`) in strict read-only mode.
+- Supports **three execution modes** via `--mode {multi,single,offline}`:
+  - `multi` (default): `ReconAgent` → parallel specialists (`SecurityAgent`, `SupplyChainCIAgent`, `QualityTestAgent`) with isolated workspaces & scoped tools → `CriticAgent` (cross-agent deduplication, severity resolution, baseline ratchet, health scoring).
+  - `single`: one dynamic Gemini tool-calling loop after deterministic recon.
+  - `offline`: deterministic/IaC/SAST/CI/history stages only (zero API key or network required).
+  - **HEAD + Entropy + Git History Secrets** (`SEC-001`, `SEC-002`, `SEC-007`, `SEC-008`): scans active files, Shannon-entropy context-bound assignments, and commit diffs (`--history-depth`).
+  - **CI/CD Supply Chain** (`SEC-003`..`SEC-006`, `SEC-009`..`SEC-013`, `TEST-001`): GitHub Actions (`pull_request_target`, event interpolation, `GITHUB_ENV`, `curl | sh`, cache poisoning, missing `permissions`, unpinned actions, disabled gates) and GitLab CI.
+  - **IaC & Container Security** (`SEC-014`..`SEC-019`, `CFG-001`): Dockerfiles, Docker Compose, Kubernetes manifests, and Terraform.
+  - **Python AST SAST** (`SEC-020`..`SEC-025`, `CFG-002`): zero-comment-noise checks via stdlib `ast` (`eval`/`exec`, `pickle`, unsafe `yaml.load`, `shell=True`, `verify=False`, weak `md5`/`sha1`, SQL interpolation, `debug=True`).
+  - **Live SCA & Remote Posture** (`DEP-001`): OSV.dev batch vulnerability queries (`requirements*.txt`, `pyproject.toml`, `package-lock.json`, `go.mod`, `Cargo.lock`) and OpenSSF Scorecard API posture checks (skipped cleanly in `--offline` or `--no-network-checks`).
+  - **Baseline Ratchet & PR Diff Mode**: `--save-baseline` / `--baseline` suppress legacy debt by line-independent SHA-256 fingerprints; `--changed-since <ref>` scans only changed files.
+  - **Health Score & Stage Verification Ledger**: deterministic 0–100 (A–F) score plus explicit `PASSED`/`FINDINGS`/`SKIPPED`/`ERROR` status for every stage in stdout, Markdown, and SARIF `runs[0].properties`.
+- Exports **JSON** (`--format json`), **SARIF v2.1.0** (`--format sarif` for GitHub Code Scanning), and **Markdown** (`--format markdown`).
+- Supports CI policy gating (`--fail-on critical|high|medium|low`), rule suppression (`--ignore-rules`), and category filtering (`--categories`).
 - Verifies file findings against a file already read and a matching short snippet before adding them to the report.
 - Redacts common credentials in tool output, traces, and final findings.
-- Never executes code from the cloned repository or modifies the clone.
+- Never executes code from the inspected repository or modifies it.
 - Writes partial findings if the model fails or reaches its step/time limit; incomplete runs exit nonzero.
 
 ## Requirements
@@ -23,7 +35,7 @@ A plain-Python agent that inspects a public GitHub repository for defensible Dev
 ```bash
 python -m venv .venv
 source .venv/bin/activate                 # Windows: .venv\Scripts\Activate.ps1
-python -m pip install -r requirements.txt
+python -m pip install -e ".[dev]"         # Or: python -m pip install -r requirements.txt
 cp .env.example .env                      # Windows: copy .env.example .env
 ```
 
@@ -43,18 +55,42 @@ Edit `.env` locally and set `GEMINI_API_KEY`. Never paste the key into source co
 
 ## Run an audit
 
+Audit a public GitHub repository with Gemini + deterministic pre-checks:
+
 ```bash
-python agent.py \
+devops-audit \
   --repo https://github.com/OWNER/REPOSITORY \
   --output report.json \
   --trace-output trace.jsonl
 ```
 
-`--repo` and `--output` are required. `--trace-output` is optional and writes redacted JSON Lines records of model-selected tool calls and model switches. `--max-steps` overrides `MAX_STEPS`; `--timeout-seconds` sets the total clone-plus-audit limit and is capped at 600 seconds.
+Audit a local checkout offline (no API key needed) and fail CI on `high` or `critical` findings:
+
+```bash
+devops-audit \
+  --path . \
+  --offline \
+  --format sarif \
+  --output audit.sarif \
+  --fail-on high
+```
+
+Target is required via `--repo` (public GitHub HTTPS URL) or `--path` (local directory), along with `--output`. Optional flags:
+- `--format {json,sarif,markdown}` (default: `json`)
+- `--offline` (run deterministic checks only without calling Gemini or network APIs)
+- `--no-network-checks` (skip OSV.dev SCA and OpenSSF Scorecard HTTP lookups while still allowing Gemini)
+- `--no-history` / `--history-depth N` (toggle or bound git commit-history secret scanning, default `50`)
+- `--changed-since REF` (PR diff mode: audit only files changed since `REF`)
+- `--baseline PATH` / `--save-baseline PATH` (suppress legacy findings via stable fingerprints and fail only on net-new regressions)
+- `--fail-on {critical,high,medium,low}` (exit with code `3` when findings meet or exceed this severity)
+- `--ignore-rules SEC-006,HYG-001` (comma-separated rule IDs to suppress)
+- `--categories security,ci` (comma-separated category allowlist)
+- `--trace-output` (redacted JSONL trace)
+- `--max-steps` (overrides `MAX_STEPS`), `--timeout-seconds` (capped at `600`), `--quiet` (hide stderr progress)
 
 If the active model is rate-limited or returns a transient server/network error, the agent tries each model in `LLM_FALLBACK_MODELS`. It sends the fallback the full current conversation, including prior tool results, and keeps using the model that succeeds for later turns. A fallback cannot help if all configured models are unavailable or their quotas are exhausted.
 
-Exit status is `0` when the audit finishes and the report is written. A partial report is still written after an LLM failure, timeout, or step limit, and the process exits nonzero with a warning. Clone, URL, configuration, and output-file failures also exit nonzero.
+Exit status is `0` when the audit completes without breaching `--fail-on`, `3` when `--fail-on` is triggered, and `1` (or `2` for CLI argument errors) on incomplete runs, clone/URL errors, or configuration/output failures. Partial reports are still written on LLM timeout or step limit.
 
 ## Report format
 
@@ -86,12 +122,17 @@ Allowed categories are `repository_hygiene`, `dependency_management`, `code_qual
 
 | File | Responsibility |
 |---|---|
-| `agent.py` | CLI, validated clone lifecycle, timeouts, JSON/trace output |
-| `agent_loop.py` | Dynamic LLM/tool loop, step limit, trace, partial results |
+| `agent.py` | CLI (`--repo`/`--path`, `--format`, `--offline`, `--fail-on`), clone lifecycle, output |
+| `agent_loop.py` | Single-agent loop and dispatcher into multi-agent orchestration |
+| `agents.py` | Specialized agents (`ReconAgent`, `SecurityAgent`, `SupplyChainCIAgent`, `QualityTestAgent`, `CriticAgent`) and parallel orchestrator |
+| `checks.py` | Stage orchestration, HEAD secrets, core workflows, hygiene, `--changed-since` diff mode |
+| `scanners.py` | Entropy secrets, git history secrets, deep CI (GHA + GitLab), IaC, Python AST SAST, OSV.dev SCA, OpenSSF Scorecard |
 | `llm.py` | Gemini SDK setup, manual function calling, transient retries and model fallback |
 | `prompts.py` | Audit scope, evidence rules, precision and severity guidance |
-| `tools.py` | GitHub URL validation, safe clone, redaction, read-only inspection tools |
-| `report.py` | Finding schema validation, evidence verification, de-duplication, JSON writing |
+| `tools.py` | GitHub URL validation, safe clone, expanded redaction, read-only inspection tools |
+| `report.py` | Finding schema validation, filtering, JSON/SARIF/Markdown formatting |
+| `action.yml` | Composite GitHub Action for automated PR/CI audits |
+| `Dockerfile` / `docker-compose.yml` | Hardened multi-stage non-root container packaging |
 | `main.py` | Small reusable `generate_text(prompt)` helper for other Python code |
 | `tests/` | Local tests; they mock provider calls and do not require a key or network |
 
@@ -106,6 +147,24 @@ The agent does not pre-run an inspection checklist. It gives the model a reposit
 - File findings require a prior `read_file`, a valid line if supplied, and a snippet found in the redacted file contents. Missing-file findings require a prior `list_files` call.
 - Remote properties such as branch protection are not inferred from local files. Optional files are not defects when an equivalent is present.
 - The cloned repository is never executed, installed, or modified.
+
+## Docker / Container Usage
+
+```bash
+docker build -t devops-audit-agent:1.0.0 .
+
+# Offline audit of the current directory (read-only mount)
+docker run --rm \
+  --read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges:true \
+  -v "$PWD:/workspace:ro" -v "$PWD/audit-output:/output" \
+  devops-audit-agent:1.0.0 \
+  --path /workspace --offline --format markdown --output /output/report.md
+
+# Or with Docker Compose
+docker compose up --build
+```
+
+The image uses a multi-stage build pinned to `python:3.12.8-slim`, runs as non-root `appuser` (UID `10001`), excludes `.env` via `.dockerignore`, and drops all Linux capabilities under Compose.
 
 ## Tests and lint
 

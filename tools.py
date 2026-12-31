@@ -25,10 +25,18 @@ MAX_SEARCH_MATCHES = 50
 
 _SECRET_PATTERNS = (
     (re.compile(r"\bAKIA[0-9A-Z]{16}\b"), "[REDACTED_AWS_KEY]"),
-    (re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}\b"), "[REDACTED_GITHUB_TOKEN]"),
-    (re.compile(r"\bsk-[A-Za-z0-9]{20,}\b"), "[REDACTED_TOKEN]"),
+    (re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b"), "[REDACTED_GITHUB_TOKEN]"),
+    (re.compile(r"\bsk-ant-[A-Za-z0-9_-]{20,}\b"), "[REDACTED_ANTHROPIC_KEY]"),
+    (re.compile(r"\bsk-[A-Za-z0-9_-]{20,}\b"), "[REDACTED_TOKEN]"),
     (re.compile(r"\bAIza[0-9A-Za-z_-]{30,}\b"), "[REDACTED_GOOGLE_KEY]"),
     (re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b"), "[REDACTED_SLACK_TOKEN]"),
+    (re.compile(r"\bhf_[A-Za-z0-9]{20,}\b"), "[REDACTED_HF_TOKEN]"),
+    (re.compile(r"\bpypi-[A-Za-z0-9_-]{20,}\b"), "[REDACTED_PYPI_TOKEN]"),
+    (re.compile(r"\bnpm_[A-Za-z0-9]{20,}\b"), "[REDACTED_NPM_TOKEN]"),
+    (
+        re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://[^:\s/@]+:)([^@\s/]+)(@)"),
+        r"\1[REDACTED]\3",
+    ),
     (
         re.compile(
             r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----",
@@ -36,6 +44,18 @@ _SECRET_PATTERNS = (
         ),
         "[REDACTED_PRIVATE_KEY]",
     ),
+)
+_LOCAL_NOISE_DIRS = frozenset(
+    {
+        ".venv",
+        "venv",
+        "node_modules",
+        "__pycache__",
+        ".pytest_cache",
+        ".ruff_cache",
+        ".mypy_cache",
+        ".tox",
+    }
 )
 _ASSIGNMENT_SECRET = re.compile(
     r"(?i)(\b(?:api[_-]?key|secret|token|passwd|password)\b\s*[=:]\s*)"
@@ -139,13 +159,40 @@ def clone_public_repo(url: str, destination: str | Path, timeout_seconds: int = 
     return clone_url
 
 
+def safe_git_command(root: str | Path, *args: str) -> list[str]:
+    """Build a git command scoped to root so non-root containers can inspect bind mounts."""
+    return ["git", "-c", f"safe.directory={Path(root).resolve()}", *args]
+
+
+def resolve_local_label(root: str | Path) -> str:
+    """Return a non-sensitive repository label for a local directory."""
+    resolved = Path(root).resolve()
+    try:
+        result = subprocess.run(
+            safe_git_command(resolved, "remote", "get-url", "origin"),
+            cwd=resolved,
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+            env={**os.environ, "GIT_TERMINAL_PROMPT": "0", "GIT_CONFIG_NOSYSTEM": "1"},
+        )
+        remote = result.stdout.strip()
+        if result.returncode == 0 and remote:
+            return redact(remote)
+    except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
+        pass
+    return f"local:{resolved.name}"
+
+
 class RepoWorkspace:
     """A read-only view of a repository checkout."""
 
-    def __init__(self, root: str | Path):
+    def __init__(self, root: str | Path, *, ignore_local_caches: bool = False):
         self.root = Path(root).resolve(strict=True)
         if not self.root.is_dir():
             raise ValueError("Repository root must be a directory.")
+        self.ignore_local_caches = ignore_local_caches
         self.files_read: set[str] = set()
         self.list_files_called = False
         self.root_listing_called = False
@@ -178,9 +225,12 @@ class RepoWorkspace:
     def _walk_files(self) -> list[tuple[str, Path, int, bool]]:
         entries: list[tuple[str, Path, int, bool]] = []
         self.walk_truncated = False
+        skipped_dirs = {".git"}
+        if self.ignore_local_caches:
+            skipped_dirs.update(_LOCAL_NOISE_DIRS)
         for current, directories, filenames in os.walk(self.root, followlinks=False):
             current_path = Path(current)
-            directories[:] = sorted(d for d in directories if d != ".git")
+            directories[:] = sorted(d for d in directories if d not in skipped_dirs)
             for directory in list(directories):
                 full_path = current_path / directory
                 if full_path.is_symlink():
@@ -357,7 +407,9 @@ class RepoWorkspace:
         return result
 
     def git_log(self, timeout_seconds: int = 10) -> str:
-        command = ["git", "log", "-n", "30", "--pretty=format:%h|%an|%ad|%s", "--date=short"]
+        command = safe_git_command(
+            self.root, "log", "-n", "30", "--pretty=format:%h|%an|%ad|%s", "--date=short"
+        )
         try:
             result = subprocess.run(
                 command,

@@ -105,6 +105,36 @@ def test_redact_masks_common_secret_formats() -> None:
     assert "REDACTED" in output
 
 
+def test_redact_masks_extended_tokens_and_urls() -> None:
+    secrets = [
+        "github_pat_11ABCDEFG01234567890_abcdefghijklmnopqrstuvwxyz",
+        "sk-ant-api03-abcdefghijklmnopqrstuvwxyz123456",
+        "hf_abcdefghijklmnopqrstuvwxyz123456",
+        "pypi-abcdefghijklmnopqrstuvwxyz123456",
+        "npm_abcdefghijklmnopqrstuvwxyz123456",
+        "postgres://dbuser:supersecretpassword@localhost:5432/app",
+    ]
+    output = redact("\n".join(secrets))
+    for secret in secrets:
+        assert secret not in output
+    assert "postgres://dbuser:[REDACTED]@localhost:5432/app" in output
+
+
+def test_ignore_local_caches_skips_venv_and_node_modules(repo_root: Path) -> None:
+    (repo_root / ".venv" / "lib").mkdir(parents=True)
+    (repo_root / ".venv" / "lib" / "pkg.py").write_text("x = 1\n", encoding="utf-8")
+    (repo_root / "node_modules" / "pkg").mkdir(parents=True)
+    (repo_root / "node_modules" / "pkg" / "index.js").write_text("x = 1\n", encoding="utf-8")
+
+    local_ws = RepoWorkspace(repo_root, ignore_local_caches=True)
+    listing = local_ws.list_files()
+    assert ".venv/" not in listing
+    assert "node_modules/" not in listing
+
+    clone_ws = RepoWorkspace(repo_root, ignore_local_caches=False)
+    assert ".venv/lib/pkg.py" in clone_ws.list_files()
+
+
 def test_normalize_github_url() -> None:
     assert normalize_github_url("https://github.com/example/repo") == (
         "https://github.com/example/repo.git"
