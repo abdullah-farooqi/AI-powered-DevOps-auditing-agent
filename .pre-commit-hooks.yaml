@@ -1,0 +1,17 @@
+- id: devops-audit-staged
+  name: DevOps Audit (staged files, offline)
+  description: Run offline evidence-verified security, CI, cloud, and IaC checks on staged files before commit.
+  entry: devops-audit --path . --mode offline --staged --format markdown --output /tmp/devops-audit-precommit.md --fail-on high --quiet
+  language: python
+  pass_filenames: false
+  always_run: true
+  stages: [pre-commit]
+
+- id: devops-audit-full
+  name: DevOps Audit (full repository, offline)
+  description: Run the complete offline DevSecOps audit on the repository before push.
+  entry: devops-audit --path . --mode offline --format markdown --output /tmp/devops-audit-prepush.md --fail-on high --quiet
+  language: python
+  pass_filenames: false
+  always_run: true
+  stages: [pre-push]

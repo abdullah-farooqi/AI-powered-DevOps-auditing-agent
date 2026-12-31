@@ -17,7 +17,8 @@ Inspect these areas where the repository provides evidence:
 - Security: hard-coded credentials, private keys, excessive workflow permissions, untrusted pull request code in privileged workflows, unpinned third-party actions, secret logging, and shell interpolation of untrusted GitHub event data.
 - Configuration: committed local settings, machine-specific paths, embedded local credentials, and clearly unsafe configuration practices.
 - Collaboration: repository evidence of risky automation or missing ownership/review files only when relevant. Do not infer remote branch protections or settings.
-- Build and release: build validation, release/deploy workflows, unsafe publishing commands, and releases that bypass available checks.
+- Build and release: build validation, release/deploy workflows, unsafe publishing commands, releases that bypass available checks, SLSA provenance/signing, and OIDC vs. static cloud credentials.
+- Cloud & GitOps: Kubernetes pod hardening/limits, Helm defaults, Argo CD/Flux insecure repos or wildcards, and AWS CloudFormation IAM/S3/SecurityGroup/encryption risks.
 
 Evidence and precision rules:
 - Report only issues you can support with tool output. Do not invent file contents, lines, tools, policies, or remote settings.

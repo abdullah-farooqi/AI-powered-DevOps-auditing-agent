@@ -1040,7 +1040,7 @@ def _extract_pinned_dependencies(workspace: RepoWorkspace, paths: list[str]) -> 
                     loc = _find_line(lines, f'name = "{pkg["name"]}"') or (1, str(pkg["name"]))
                     add("cargo", str(pkg["name"]), ver, rel, loc[0], loc[1])
 
-    return deps[:_MAX_OSV_QUERIES]
+    return deps
 
 
 def _http_json(url: str, *, payload: dict[str, Any] | None = None, timeout: int = 8) -> Any:
@@ -1055,7 +1055,8 @@ def _http_json(url: str, *, payload: dict[str, Any] | None = None, timeout: int 
 
 
 def _osv_severity(detail: dict[str, Any]) -> str:
-    db_sev = str(detail.get("database_specific", {}).get("severity", "")).upper()
+    db_specific = detail.get("database_specific")
+    db_sev = str(db_specific.get("severity", "") if isinstance(db_specific, dict) else "").upper()
     if db_sev in {"CRITICAL", "HIGH", "MEDIUM", "LOW"}:
         return db_sev.lower()
     if db_sev == "MODERATE":
@@ -1065,7 +1066,11 @@ def _osv_severity(detail: dict[str, Any]) -> str:
 
 def _osv_fixed_version(detail: dict[str, Any]) -> str | None:
     for affected in detail.get("affected", []) if isinstance(detail.get("affected"), list) else []:
+        if not isinstance(affected, dict):
+            continue
         for rng in affected.get("ranges", []) if isinstance(affected.get("ranges"), list) else []:
+            if not isinstance(rng, dict):
+                continue
             for event in rng.get("events", []) if isinstance(rng.get("events"), list) else []:
                 if isinstance(event, dict) and event.get("fixed"):
                     return str(event["fixed"])
@@ -1089,42 +1094,72 @@ def scan_dependencies_osv(
     if not deps:
         return StageResult("sca_osv", "skipped", int((time.monotonic() - started) * 1000), 0, 0, "No pinned dependencies found.")
 
-    try:
-        batch = _http_json(
-            OSV_BATCH_URL,
-            payload={"queries": [{"package": {"purl": dep["purl"]}} for dep in deps]},
-            timeout=timeout_seconds,
-        )
-    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError) as exc:
-        return StageResult("sca_osv", "error", int((time.monotonic() - started) * 1000), len(deps), 0, f"OSV lookup failed: {exc}"[:140])
+    results: list[dict[str, Any]] = []
+    for offset in range(0, len(deps), _MAX_OSV_QUERIES):
+        chunk = deps[offset : offset + _MAX_OSV_QUERIES]
+        try:
+            batch = _http_json(
+                OSV_BATCH_URL,
+                payload={"queries": [{"package": {"purl": dep["purl"]}} for dep in chunk]},
+                timeout=timeout_seconds,
+            )
+        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError) as exc:
+            return StageResult("sca_osv", "error", int((time.monotonic() - started) * 1000), offset, 0, f"OSV lookup failed: {exc}"[:140])
+        chunk_results = batch.get("results") if isinstance(batch, dict) else None
+        if not isinstance(chunk_results, list) or len(chunk_results) != len(chunk):
+            return StageResult("sca_osv", "error", int((time.monotonic() - started) * 1000), offset, 0, "OSV returned an incomplete batch response.")
+        results.extend(chunk_results)
 
-    results = batch.get("results", []) if isinstance(batch, dict) else []
     found = 0
     details_fetched = 0
+    missing_details = 0
     for dep, res in zip(deps, results):
-        vulns = res.get("vulns") if isinstance(res, dict) else None
+        if not isinstance(res, dict):
+            return StageResult("sca_osv", "error", int((time.monotonic() - started) * 1000), len(deps), found, "OSV returned malformed package data.")
+        vulns = res.get("vulns")
         if not vulns:
             continue
-        vuln_id = str(vulns[0].get("id", ""))
-        if not vuln_id:
-            continue
-        summary = f"Known vulnerability {vuln_id} affects {dep['name']}=={dep['version']}."
+        if not isinstance(vulns, list) or any(not isinstance(v, dict) for v in vulns):
+            return StageResult("sca_osv", "error", int((time.monotonic() - started) * 1000), len(deps), found, "OSV returned malformed advisory data.")
+        advisory_ids = [str(v.get("id", "")).strip() for v in vulns if v.get("id")]
+        if len(advisory_ids) != len(vulns):
+            return StageResult("sca_osv", "error", int((time.monotonic() - started) * 1000), len(deps), found, "OSV returned an advisory without an ID.")
+        summary = f"Known vulnerabilities {', '.join(advisory_ids)} affect {dep['name']}=={dep['version']}."
         severity = "high"
         fixed = None
-        if details_fetched < _MAX_OSV_DETAILS:
+        highest_rank = 0
+        dep_missing_details = 0
+        for vuln_id in advisory_ids:
+            if details_fetched >= _MAX_OSV_DETAILS:
+                missing_details += 1
+                dep_missing_details += 1
+                continue
             details_fetched += 1
             try:
                 detail = _http_json(f"{OSV_VULN_URL}{vuln_id}", timeout=5)
                 if isinstance(detail, dict):
-                    aliases = ", ".join(detail.get("aliases", [])[:2])
+                    raw_aliases = detail.get("aliases")
+                    aliases = ", ".join(str(alias) for alias in raw_aliases[:2]) if isinstance(raw_aliases, list) else ""
                     label = f"{vuln_id} ({aliases})" if aliases else vuln_id
                     raw_summary = str(detail.get("summary") or "").strip()
-                    summary = f"{dep['name']}@{dep['version']} is affected by {label}: {raw_summary}" if raw_summary else f"{dep['name']}@{dep['version']} is affected by {label}."
-                    severity = _osv_severity(detail)
-                    fixed = _osv_fixed_version(detail)
+                    detail_severity = _osv_severity(detail)
+                    rank = {"low": 1, "medium": 2, "high": 3, "critical": 4}[detail_severity]
+                    if rank > highest_rank:
+                        highest_rank = rank
+                        severity = detail_severity
+                        summary = f"{dep['name']}@{dep['version']} is affected by {label}: {raw_summary}" if raw_summary else f"{dep['name']}@{dep['version']} is affected by {label}."
+                        fixed = _osv_fixed_version(detail)
+                else:
+                    missing_details += 1
+                    dep_missing_details += 1
             except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError):
-                pass
-        rec = f"Upgrade {dep['name']} to version {fixed} or newer." if fixed else f"Upgrade {dep['name']} to a patched release and review advisory {vuln_id}."
+                missing_details += 1
+                dep_missing_details += 1
+        if dep_missing_details:
+            severity = "critical"
+            fixed = None
+            summary = f"{dep['name']}@{dep['version']} has {len(advisory_ids)} OSV advisory(s); severity could not be verified for {dep_missing_details}."
+        rec = f"Upgrade {dep['name']} to version {fixed} or newer." if fixed else f"Upgrade {dep['name']} to a patched release and review advisories {', '.join(advisory_ids)}."
         if _record_file(
             workspace,
             findings,
@@ -1135,19 +1170,19 @@ def scan_dependencies_osv(
             line=dep["line"],
             snippet=dep["snippet"],
             description=summary[:500],
-            evidence=f"OSV.dev advisory {vuln_id} matches {dep['purl']}.",
+            evidence=f"OSV.dev advisories {', '.join(advisory_ids)} match {dep['purl']}.",
             recommendation=rec,
         ):
             found += 1
-            recorded.append(f"DEP-001 ({dep['name']}@{dep['version']}:{vuln_id})")
+            recorded.append(f"DEP-001 ({dep['name']}@{dep['version']}:{', '.join(advisory_ids)})")
 
     return StageResult(
         "sca_osv",
-        "findings" if found else "passed",
+        "error" if missing_details else ("findings" if found else "passed"),
         int((time.monotonic() - started) * 1000),
         len(deps),
         found,
-        f"Queried {len(deps)} pinned package(s) via OSV.dev.",
+        f"Queried {len(deps)} pinned package(s) via OSV.dev; advisory details unavailable={missing_details}.",
     )
 
 

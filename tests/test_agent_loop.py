@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 
 from devops_audit import loop as agent_loop
-from devops_audit.llm import LLMReply, ToolCall
+from devops_audit.llm import LLMError, LLMReply, ToolCall
 from devops_audit.loop import _completion_gaps
 from devops_audit.tools import RepoWorkspace
 
@@ -230,3 +230,33 @@ def test_offline_loop_skips_llm_client(workspace: RepoWorkspace, monkeypatch) ->
     assert result.mode == "offline"
     assert result.steps == 0
     assert result.trace[0]["type"] == "static_pre_scan"
+
+
+def test_single_fallback_discards_partial_llm_findings(
+    workspace: RepoWorkspace, monkeypatch
+) -> None:
+    monkeypatch.setattr(agent_loop, "create_client", FakeClient)
+    calls = 0
+
+    def fake_chat(_client, _prompt, _messages, _schemas, **_kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return _reply("read_file", {"path": "app.py"})
+        if calls == 2:
+            return _reply("report_violation", {
+                "rule_id": "QUAL-001", "category": "code_quality", "severity": "low",
+                "file": "app.py", "line": 1, "description": "Fixture finding",
+                "evidence": "Fixture evidence", "recommendation": "Review",
+                "snippet": 'password = "[REDACTED]"',
+            })
+        raise LLMError("fixture failure")
+
+    monkeypatch.setattr(agent_loop, "chat", fake_chat)
+    result = agent_loop.run_agent_loop(
+        workspace, "local:fixture", max_steps=4, run_static_checks=True, fallback_offline=True
+    )
+    assert result.mode == "rule_fallback"
+    assert result.completed is True
+    assert all(f.get("source") == "rule" for f in result.findings)
+    assert not any(f["rule_id"] == "QUAL-001" for f in result.findings)

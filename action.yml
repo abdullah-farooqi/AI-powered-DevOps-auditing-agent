@@ -1,5 +1,5 @@
 name: "DevOps Repository Audit"
-description: "Run evidence-verified DevOps and security audits (offline static checks or Gemini-assisted) with JSON, SARIF, and Markdown output."
+description: "Run evidence-verified DevOps, cloud, supply-chain, and security audits (offline static checks or multi-agent Gemini) with JSON, SARIF, Markdown, SBOM, and Step Summary output."
 
 inputs:
   path:
@@ -10,6 +10,10 @@ inputs:
     description: "Run deterministic checks only without calling Gemini"
     required: false
     default: "true"
+  fallback-offline:
+    description: "Gracefully fall back to verified rule-based results if the LLM stage is unavailable"
+    required: false
+    default: "true"
   format:
     description: "Output format: json, sarif, or markdown"
     required: false
@@ -18,6 +22,14 @@ inputs:
     description: "Output report file path"
     required: false
     default: "devops-audit-report.sarif"
+  sbom-output:
+    description: "Optional path to export a CycloneDX 1.5 JSON SBOM"
+    required: false
+    default: ""
+  policy-file:
+    description: "Optional path to a .devops-audit.yml policy file"
+    required: false
+    default: ""
   fail-on:
     description: "Minimum severity to fail the workflow (critical, high, medium, low)"
     required: false
@@ -30,6 +42,10 @@ inputs:
     description: "Comma-separated categories to include"
     required: false
     default: ""
+  step-summary:
+    description: "Append a Markdown summary table to GITHUB_STEP_SUMMARY"
+    required: false
+    default: "true"
   gemini-api-key:
     description: "Gemini API key when offline is false"
     required: false
@@ -55,16 +71,28 @@ runs:
       env:
         INPUT_PATH: ${{ inputs.path }}
         INPUT_OFFLINE: ${{ inputs.offline }}
+        INPUT_FALLBACK_OFFLINE: ${{ inputs.fallback-offline }}
         INPUT_FORMAT: ${{ inputs.format }}
         INPUT_OUTPUT: ${{ inputs.output }}
+        INPUT_SBOM_OUTPUT: ${{ inputs.sbom-output }}
+        INPUT_POLICY_FILE: ${{ inputs.policy-file }}
         INPUT_FAIL_ON: ${{ inputs.fail-on }}
         INPUT_IGNORE_RULES: ${{ inputs.ignore-rules }}
         INPUT_CATEGORIES: ${{ inputs.categories }}
+        INPUT_STEP_SUMMARY: ${{ inputs.step-summary }}
         GEMINI_API_KEY: ${{ inputs.gemini-api-key }}
       run: |
         args=(--path "$INPUT_PATH" --format "$INPUT_FORMAT" --output "$INPUT_OUTPUT")
         if [ "$INPUT_OFFLINE" = "true" ]; then
           args+=(--offline)
+        elif [ "$INPUT_FALLBACK_OFFLINE" = "true" ]; then
+          args+=(--fallback-offline)
+        fi
+        if [ -n "$INPUT_SBOM_OUTPUT" ]; then
+          args+=(--sbom-output "$INPUT_SBOM_OUTPUT")
+        fi
+        if [ -n "$INPUT_POLICY_FILE" ]; then
+          args+=(--policy-file "$INPUT_POLICY_FILE")
         fi
         if [ -n "$INPUT_FAIL_ON" ]; then
           args+=(--fail-on "$INPUT_FAIL_ON")
@@ -75,5 +103,33 @@ runs:
         if [ -n "$INPUT_CATEGORIES" ]; then
           args+=(--categories "$INPUT_CATEGORIES")
         fi
+
         echo "report_path=$INPUT_OUTPUT" >> "$GITHUB_OUTPUT"
+        set +e
         devops-audit "${args[@]}"
+        audit_exit=$?
+        set -e
+
+        if [ "$INPUT_STEP_SUMMARY" = "true" ] && [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+          if [ "$INPUT_FORMAT" = "markdown" ] && [ -f "$INPUT_OUTPUT" ]; then
+            cat "$INPUT_OUTPUT" >> "$GITHUB_STEP_SUMMARY"
+          else
+            summary_tmp="${RUNNER_TEMP:-/tmp}/devops-audit-summary.md"
+            summary_args=(--path "$INPUT_PATH" --offline --format markdown --output "$summary_tmp" --quiet)
+            if [ -n "$INPUT_POLICY_FILE" ]; then
+              summary_args+=(--policy-file "$INPUT_POLICY_FILE")
+            fi
+            if [ -n "$INPUT_IGNORE_RULES" ]; then
+              summary_args+=(--ignore-rules "$INPUT_IGNORE_RULES")
+            fi
+            if [ -n "$INPUT_CATEGORIES" ]; then
+              summary_args+=(--categories "$INPUT_CATEGORIES")
+            fi
+            devops-audit "${summary_args[@]}" >/dev/null 2>&1 || true
+            if [ -f "$summary_tmp" ]; then
+              cat "$summary_tmp" >> "$GITHUB_STEP_SUMMARY"
+            fi
+          fi
+        fi
+
+        exit "$audit_exit"

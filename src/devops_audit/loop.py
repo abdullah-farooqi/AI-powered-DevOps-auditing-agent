@@ -174,6 +174,8 @@ def run_agent_loop(
     scan_history: bool = True,
     max_history_commits: int = 50,
     changed_since: str | None = None,
+    staged: bool = False,
+    policy: Any = None,
     baseline_fps: set[str] | None = None,
     ignore_rules: set[str] | None = None,
     categories: set[str] | None = None,
@@ -181,6 +183,8 @@ def run_agent_loop(
     fallback_offline: bool = False,
 ) -> AuditResult:
     """Run a bounded audit across static, supply-chain, IaC, SAST, and LLM stages."""
+    if staged:
+        workspace.staged_index = True
     if orchestrate and not offline:
         from .agents import run_multi_agent_audit
 
@@ -194,6 +198,8 @@ def run_agent_loop(
             scan_history=scan_history,
             max_history_commits=max_history_commits,
             changed_since=changed_since,
+            staged=staged,
+            policy=policy,
             baseline_fps=baseline_fps,
             ignore_rules=ignore_rules,
             categories=categories,
@@ -202,7 +208,13 @@ def run_agent_loop(
         )
     started_at = time.monotonic()
     repo_tools = RepositoryTools(workspace, timeout_seconds=tool_timeout_seconds)
-    findings = FindingStore(workspace, ignore_rules=ignore_rules, categories=categories)
+    overrides = policy.severity_overrides if policy else None
+    findings = FindingStore(
+        workspace,
+        ignore_rules=ignore_rules,
+        categories=categories,
+        severity_overrides=overrides,
+    )
     trace: list[dict[str, Any]] = []
     static_summary: list[str] = []
     stages: list[dict[str, Any]] = []
@@ -217,6 +229,8 @@ def run_agent_loop(
             scan_history=scan_history,
             max_history_commits=max_history_commits,
             changed_since=changed_since,
+            staged=staged,
+            policy=policy,
         )
         for item in findings.findings:
             item.setdefault("source", "rule")
@@ -464,7 +478,7 @@ def run_agent_loop(
     if fallback_used:
         trace.append({"step": steps, "type": "rule_fallback", "reason": redact(str(error_message))[:400]})
         llm_status = "skipped"
-        llm_detail = f"Fallback to rule-based results ({error_message[:120]})."
+        llm_detail = f"Fallback to rule-based results; discarded {llm_findings} partial LLM finding(s) ({error_message[:120]})."
         result_completed = True
         result_error: str | None = None
         result_mode = "rule_fallback"
@@ -484,7 +498,8 @@ def run_agent_loop(
             "detail": llm_detail,
         }
     )
-    final_findings, suppressed = filter_against_baseline(findings.findings, baseline_fps or set())
+    result_findings = findings.findings[:findings_before_llm] if fallback_used else findings.findings
+    final_findings, suppressed = filter_against_baseline(result_findings, baseline_fps or set())
     score = compute_health_score(final_findings)
     stages.append(
         {

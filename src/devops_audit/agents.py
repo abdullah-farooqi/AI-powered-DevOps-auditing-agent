@@ -24,7 +24,6 @@ from .report import (
     REPORT_TOOL_SCHEMA,
     SEVERITY_RANK,
     FindingStore,
-    _normalize_whitespace,
     compute_health_score,
     filter_against_baseline,
 )
@@ -92,6 +91,7 @@ def _run_specialist(
     spec: AgentSpec,
     workspace_root: Any,
     ignore_local_caches: bool,
+    staged_index: bool,
     repository_url: str,
     shared_brief: str,
     *,
@@ -100,6 +100,7 @@ def _run_specialist(
     tool_timeout_seconds: int,
     ignore_rules: set[str] | None,
     user_categories: set[str] | None,
+    severity_overrides: dict[str, str] | None,
     progress_callback: Callable[[str], None] | None,
 ) -> dict[str, Any]:
     """Run one isolated specialist agent with its own workspace view and finding store."""
@@ -122,9 +123,16 @@ def _run_specialist(
             "detail": "Excluded by --categories filter.",
         }
 
-    workspace = RepoWorkspace(workspace_root, ignore_local_caches=ignore_local_caches)
+    workspace = RepoWorkspace(
+        workspace_root, ignore_local_caches=ignore_local_caches, staged_index=staged_index
+    )
     repo_tools = RepositoryTools(workspace, timeout_seconds=tool_timeout_seconds)
-    findings = FindingStore(workspace, ignore_rules=ignore_rules, categories=allowed)
+    findings = FindingStore(
+        workspace,
+        ignore_rules=ignore_rules,
+        categories=allowed,
+        severity_overrides=severity_overrides,
+    )
     tool_schemas = _schemas_for_spec(spec)
     system_prompt = f"{AUDIT_SYSTEM_PROMPT}\n\n{spec.focus_prompt}"
     messages: list[dict[str, Any]] = [
@@ -302,8 +310,7 @@ def _critic_synthesize(
 ) -> tuple[list[dict[str, Any]], int, int, dict[str, Any]]:
     """Deduplicate cross-agent findings, resolve severity conflicts, and apply baseline."""
     merged: list[dict[str, Any]] = []
-    by_loc: dict[tuple[str, str | None, int | None], int] = {}
-    by_desc: dict[tuple[str | None, str], int] = {}
+    by_loc: dict[tuple[str, str | None, int | None, str | None], int] = {}
     duplicates = 0
 
     candidates: list[dict[str, Any]] = [{**f, "source": f.get("source", "rule")} for f in recon_findings]
@@ -312,14 +319,8 @@ def _critic_synthesize(
         candidates.extend({**f, "source": f.get("source", source_label)} for f in run["findings"])
 
     for item in candidates:
-        loc_key = (str(item["rule_id"]), item.get("file"), item.get("line"))
-        desc_key = (
-            item.get("file"),
-            _normalize_whitespace(str(item.get("description", ""))).casefold(),
-        )
+        loc_key = (str(item["rule_id"]), item.get("file"), item.get("line"), item.get("commit"))
         existing_idx = by_loc.get(loc_key)
-        if existing_idx is None:
-            existing_idx = by_desc.get(desc_key)
 
         if existing_idx is not None:
             duplicates += 1
@@ -333,7 +334,6 @@ def _critic_synthesize(
         idx = len(merged)
         merged.append(dict(item))
         by_loc[loc_key] = idx
-        by_desc[desc_key] = idx
 
     final_findings, suppressed = filter_against_baseline(merged, baseline_fps or set())
     score = compute_health_score(final_findings)
@@ -351,6 +351,8 @@ def run_multi_agent_audit(
     scan_history: bool = True,
     max_history_commits: int = 50,
     changed_since: str | None = None,
+    staged: bool = False,
+    policy: Any = None,
     baseline_fps: set[str] | None = None,
     ignore_rules: set[str] | None = None,
     categories: set[str] | None = None,
@@ -359,9 +361,17 @@ def run_multi_agent_audit(
     specs: tuple[AgentSpec, ...] = SPECIALIST_SPECS,
 ) -> AuditResult:
     """Orchestrate Recon -> Parallel Specialist Agents -> Critic Verification."""
+    if staged:
+        workspace.staged_index = True
     started_at = time.monotonic()
     deadline = started_at + timeout_seconds
-    recon_store = FindingStore(workspace, ignore_rules=ignore_rules, categories=categories)
+    overrides = policy.severity_overrides if policy else None
+    recon_store = FindingStore(
+        workspace,
+        ignore_rules=ignore_rules,
+        categories=categories,
+        severity_overrides=overrides,
+    )
 
     # Phase 1: ReconAgent (deterministic scanners + optional OSV/Scorecard)
     recon_started = time.monotonic()
@@ -373,6 +383,8 @@ def run_multi_agent_audit(
         scan_history=scan_history,
         max_history_commits=max_history_commits,
         changed_since=changed_since,
+        staged=staged,
+        policy=policy,
     )
     recon_ms = int((time.monotonic() - recon_started) * 1000)
     stages.append(
@@ -417,6 +429,7 @@ def run_multi_agent_audit(
                 spec,
                 workspace.root,
                 workspace.ignore_local_caches,
+                workspace.staged_index,
                 repository_url,
                 shared_brief,
                 max_steps=per_agent_steps,
@@ -424,6 +437,7 @@ def run_multi_agent_audit(
                 tool_timeout_seconds=tool_timeout_seconds,
                 ignore_rules=ignore_rules,
                 user_categories=categories,
+                severity_overrides=overrides,
                 progress_callback=progress_callback,
             ): spec
             for spec in specs
@@ -468,10 +482,10 @@ def run_multi_agent_audit(
 
     # Phase 3: CriticAgent synthesis, cross-agent dedup, baseline ratchet, health score
     critic_started = time.monotonic()
+    fallback_used = not all_completed and fallback_offline
     final_findings, suppressed, duplicates, score = _critic_synthesize(
-        recon_store.findings, specialist_results, baseline_fps
+        recon_store.findings, [] if fallback_used else specialist_results, baseline_fps
     )
-    fallback_used = False
     mode = "multi"
     completed = all_completed
     final_error = "; ".join(errors) if errors else None
@@ -480,8 +494,7 @@ def run_multi_agent_audit(
         f"Deduped={duplicates}, baseline_suppressed={suppressed}, "
         f"score={score['score']}/100 ({score['grade']})."
     )
-    if not all_completed and fallback_offline:
-        fallback_used = True
+    if fallback_used:
         mode = "rule_fallback"
         completed = True
         final_error = None

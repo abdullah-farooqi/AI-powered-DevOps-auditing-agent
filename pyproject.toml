@@ -22,6 +22,7 @@ dev = [
 
 [project.scripts]
 devops-audit = "devops_audit.cli:main"
+devops-audit-mcp = "devops_audit.mcp_server:main"
 
 [tool.setuptools]
 package-dir = {"" = "src"}

@@ -15,6 +15,7 @@ from dotenv import load_dotenv
 from .checks import _active_files
 from .llm import LLMError
 from .loop import AuditResult, run_agent_loop
+from .policy import DEFAULT_POLICY_FILENAME, AuditPolicy, load_policy
 from .remediate import apply_safe_fixes
 from .report import (
     CATEGORIES,
@@ -110,9 +111,24 @@ def _parser(default_max_steps: int = 25) -> argparse.ArgumentParser:
         default=50,
         help="Maximum commits to inspect for deleted secrets (default: 50)",
     )
-    parser.add_argument(
+    diff_group = parser.add_mutually_exclusive_group()
+    diff_group.add_argument(
         "--changed-since",
         help="Only audit files changed since this git ref (PR diff mode)",
+    )
+    diff_group.add_argument(
+        "--staged",
+        action="store_true",
+        help="Only audit files currently staged in git (pre-commit mode)",
+    )
+    parser.add_argument(
+        "--policy-file",
+        help="Path to a .devops-audit.yml policy file (explicitly required for --repo)",
+    )
+    parser.add_argument(
+        "--no-policy",
+        action="store_true",
+        help="Disable auto-loading .devops-audit.yml on local --path audits",
     )
     parser.add_argument(
         "--baseline",
@@ -198,6 +214,20 @@ def main(argv: list[str] | None = None) -> int:
     if args.dry_run and not args.fix:
         parser.error("--dry-run requires --fix")
 
+    if args.staged and not args.path:
+        parser.error("--staged is only supported with --path (local repositories)")
+
+    policy: AuditPolicy | None = None
+    try:
+        if args.policy_file:
+            policy = load_policy(args.policy_file)
+        elif args.path and not args.no_policy:
+            candidate_policy = Path(args.path).resolve() / DEFAULT_POLICY_FILENAME
+            if candidate_policy.is_file():
+                policy = load_policy(candidate_policy)
+    except (ValueError, TypeError) as exc:
+        parser.error(f"Invalid policy configuration: {exc}")
+
     baseline_fps: set[str] | None = None
     if args.baseline:
         try:
@@ -211,6 +241,11 @@ def main(argv: list[str] | None = None) -> int:
         unknown = sorted(raw_categories - CATEGORIES)
         if unknown:
             parser.error(f"Unsupported categories: {', '.join(unknown)}")
+    if policy is not None:
+        ignore_rules |= set(policy.ignore_rules)
+        if not raw_categories and policy.categories is not None:
+            raw_categories = set(policy.categories)
+    effective_fail_on = args.fail_on or (policy.fail_on if policy else None)
 
     try:
         clone_timeout = _environment_integer("CLONE_TIMEOUT_SECONDS", 120)
@@ -246,6 +281,8 @@ def main(argv: list[str] | None = None) -> int:
             "scan_history": not args.no_history,
             "max_history_commits": args.history_depth,
             "changed_since": args.changed_since,
+            "staged": args.staged,
+            "policy": policy,
             "baseline_fps": baseline_fps,
             "ignore_rules": ignore_rules or None,
             "categories": raw_categories or None,
@@ -299,8 +336,14 @@ def main(argv: list[str] | None = None) -> int:
                 **loop_kwargs,
             )
             if args.sbom_output:
+                sbom_workspace = (
+                    RepoWorkspace(local_root, ignore_local_caches=True) if args.staged else workspace
+                )
                 sbom_count = write_cyclonedx_sbom(
-                    workspace, repository_label, _active_files(workspace), args.sbom_output
+                    sbom_workspace,
+                    repository_label,
+                    _active_files(sbom_workspace),
+                    args.sbom_output,
                 )
                 log_progress(f"CycloneDX SBOM written to {args.sbom_output} ({sbom_count} component(s)).")
 
@@ -361,9 +404,9 @@ def main(argv: list[str] | None = None) -> int:
         detail = f" {result.error}" if result.error else ""
         print(f"Audit incomplete; partial report was written.{detail}", file=sys.stderr)
         return 1
-    if exceeds_severity_threshold(result.findings, args.fail_on):
+    if exceeds_severity_threshold(result.findings, effective_fail_on):
         print(
-            f"Policy threshold failed: findings meet or exceed '{args.fail_on}'.",
+            f"Policy threshold failed: findings meet or exceed '{effective_fail_on}'.",
             file=sys.stderr,
         )
         return EXIT_POLICY_VIOLATION

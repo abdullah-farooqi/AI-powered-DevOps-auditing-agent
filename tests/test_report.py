@@ -3,11 +3,16 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
+
 from devops_audit.report import (
     FindingStore,
     exceeds_severity_threshold,
+    filter_against_baseline,
+    finding_fingerprint,
     format_markdown_report,
     format_sarif_report,
+    load_baseline,
     write_report,
 )
 from devops_audit.tools import RepoWorkspace
@@ -66,6 +71,48 @@ def test_snippet_and_line_are_verified(workspace: RepoWorkspace) -> None:
     store = FindingStore(workspace)
     assert "snippet was not found" in store.add(_finding(snippet="totally invented evidence"))
     assert "past the end" in store.add(_finding(line=50))
+    assert "snippet was not found" in store.add(_finding(snippet=";,.", line=1))
+
+
+def test_same_description_at_new_location_survives_baseline(tmp_path: Path) -> None:
+    root = tmp_path / "repo"
+    root.mkdir()
+    source = root / "app.py"
+    source.write_text("eval('one')\n", encoding="utf-8")
+    original_ws = RepoWorkspace(root)
+    original_ws.read_file("app.py")
+    original = FindingStore(original_ws)
+    assert original.add(_finding(rule_id="SEC-020", snippet="eval('one')")) == "Finding recorded."
+    baseline = {finding_fingerprint(original.findings[0])}
+
+    source.write_text("eval('one')\neval('two')\n", encoding="utf-8")
+    current_ws = RepoWorkspace(root)
+    current_ws.read_file("app.py")
+    current = FindingStore(current_ws)
+    assert current.add(_finding(rule_id="SEC-020", line=1, snippet="eval('one')")) == "Finding recorded."
+    assert current.add(_finding(rule_id="SEC-020", line=2, snippet="eval('two')")) == "Finding recorded."
+    remaining, suppressed = filter_against_baseline(current.findings, baseline)
+    assert suppressed == 1
+    assert len(remaining) == 1
+    assert remaining[0]["line"] == 2
+
+
+def test_json_report_preserves_fingerprints_for_baseline(tmp_path: Path) -> None:
+    root = tmp_path / "repo"
+    root.mkdir()
+    (root / "app.py").write_text("eval('one')\n", encoding="utf-8")
+    workspace = RepoWorkspace(root)
+    workspace.read_file("app.py")
+    store = FindingStore(workspace)
+    assert store.add(_finding(rule_id="SEC-020", snippet="eval('one')")) == "Finding recorded."
+    report_path = tmp_path / "report.json"
+    write_report("local:repo", store.findings, report_path)
+    assert load_baseline(report_path) == {finding_fingerprint(store.findings[0])}
+
+    legacy_path = tmp_path / "legacy.json"
+    legacy_path.write_text('{"version": 1, "fingerprints": []}', encoding="utf-8")
+    with pytest.raises(ValueError, match="Legacy baseline"):
+        load_baseline(legacy_path)
 
 
 def test_report_path_must_be_read_before_finding(workspace: RepoWorkspace) -> None:

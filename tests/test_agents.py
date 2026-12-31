@@ -182,6 +182,15 @@ def test_multi_agent_partial_failure_preserves_healthy_findings(
     assert stage_map["agent:quality_test"]["status"] == "findings"
     assert stage_map["agent:supply_chain_ci"]["status"] == "passed"
 
+    seen.clear()
+    fallback = agents.run_multi_agent_audit(
+        RepoWorkspace(root), "local:partial", max_steps=6, fallback_offline=True
+    )
+    assert fallback.mode == "rule_fallback"
+    assert fallback.completed is True
+    assert all(f.get("source") == "rule" for f in fallback.findings)
+    assert not any(f["rule_id"] == "QUAL-002" for f in fallback.findings)
+
 
 def test_fallback_offline_and_provenance_tags_across_formats(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch

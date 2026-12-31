@@ -188,11 +188,15 @@ def resolve_local_label(root: str | Path) -> str:
 class RepoWorkspace:
     """A read-only view of a repository checkout."""
 
-    def __init__(self, root: str | Path, *, ignore_local_caches: bool = False):
+    def __init__(
+        self, root: str | Path, *, ignore_local_caches: bool = False, staged_index: bool = False
+    ):
         self.root = Path(root).resolve(strict=True)
         if not self.root.is_dir():
             raise ValueError("Repository root must be a directory.")
         self.ignore_local_caches = ignore_local_caches
+        self.staged_index = staged_index
+        self._staged_paths: set[str] | None = None
         self.files_read: set[str] = set()
         self.list_files_called = False
         self.root_listing_called = False
@@ -216,6 +220,8 @@ class RepoWorkspace:
         candidate = self.root.joinpath(*parts).resolve(strict=False)
         if candidate == self.root or self.root not in candidate.parents:
             raise ValueError("Path escapes repository.")
+        if ".git" in candidate.relative_to(self.root).parts:
+            raise ValueError("Reading .git internals is not allowed.")
         return candidate
 
     @staticmethod
@@ -225,6 +231,18 @@ class RepoWorkspace:
     def _walk_files(self) -> list[tuple[str, Path, int, bool]]:
         entries: list[tuple[str, Path, int, bool]] = []
         self.walk_truncated = False
+        if self.staged_index:
+            for rel in sorted(self._get_staged_paths(), key=str.casefold):
+                path = self.root / rel
+                try:
+                    size = path.lstat().st_size
+                except OSError:
+                    size = 0
+                entries.append((rel, path, size, path.is_symlink()))
+                if len(entries) >= MAX_WALK_ENTRIES:
+                    self.walk_truncated = True
+                    break
+            return entries
         skipped_dirs = {".git"}
         if self.ignore_local_caches:
             skipped_dirs.update(_LOCAL_NOISE_DIRS)
@@ -263,9 +281,12 @@ class RepoWorkspace:
                 base = self.safe_path(clean_dir)
             except ValueError as exc:
                 return f"Error: {exc}"
-            if not base.is_dir():
-                return f"Error: not a directory: {directory}"
             normalized_directory = self.normalize_relative_path(clean_dir).rstrip("/") + "/"
+            if not base.is_dir() and not (
+                self.staged_index
+                and any(path.startswith(normalized_directory) for path in self._get_staged_paths())
+            ):
+                return f"Error: not a directory: {directory}"
 
         entries = [
             entry
@@ -293,6 +314,37 @@ class RepoWorkspace:
 
     def _read_text(self, relative_path: str) -> tuple[Path, str]:
         full_path = self.safe_path(relative_path)
+        if self.staged_index:
+            normalized = self.normalize_relative_path(relative_path)
+            if normalized not in self._get_staged_paths():
+                raise FileNotFoundError(f"File is not staged: {relative_path}")
+            command = safe_git_command(self.root, "cat-file", "-s", f":{normalized}")
+            try:
+                size_result = subprocess.run(
+                    command, cwd=self.root, capture_output=True, timeout=10, check=False,
+                    env={**os.environ, "GIT_TERMINAL_PROMPT": "0", "GIT_CONFIG_NOSYSTEM": "1"},
+                )
+                if size_result.returncode:
+                    raise ValueError(f"Could not read staged file: {relative_path}")
+                size = int(size_result.stdout.strip())
+                if size > MAX_READ_BYTES:
+                    raise ValueError(f"File is too large to inspect ({size} bytes).")
+                result = subprocess.run(
+                    safe_git_command(self.root, "cat-file", "blob", f":{normalized}"),
+                    cwd=self.root, capture_output=True, timeout=10, check=False,
+                    env={**os.environ, "GIT_TERMINAL_PROMPT": "0", "GIT_CONFIG_NOSYSTEM": "1"},
+                )
+            except (FileNotFoundError, subprocess.TimeoutExpired, OSError) as exc:
+                raise ValueError(f"Could not read staged file: {relative_path}") from exc
+            if result.returncode:
+                raise ValueError(f"Could not read staged file: {relative_path}")
+            data = result.stdout
+            if b"\x00" in data:
+                raise ValueError("Binary file, not shown.")
+            try:
+                return full_path, data.decode("utf-8")
+            except UnicodeDecodeError as exc:
+                raise ValueError("Binary or non-UTF-8 file, not shown.") from exc
         if not full_path.is_file():
             raise FileNotFoundError(f"File not found: {relative_path}")
         size = full_path.stat().st_size
@@ -305,6 +357,26 @@ class RepoWorkspace:
             return full_path, data.decode("utf-8")
         except UnicodeDecodeError as exc:
             raise ValueError("Binary or non-UTF-8 file, not shown.") from exc
+
+    def _get_staged_paths(self) -> set[str]:
+        if self._staged_paths is None:
+            try:
+                result = subprocess.run(
+                    safe_git_command(
+                        self.root, "diff", "--cached", "--name-only", "--diff-filter=ACMR", "-z", "--"
+                    ),
+                    cwd=self.root, capture_output=True, timeout=10, check=False,
+                    env={**os.environ, "GIT_TERMINAL_PROMPT": "0", "GIT_CONFIG_NOSYSTEM": "1"},
+                )
+            except (FileNotFoundError, subprocess.TimeoutExpired, OSError) as exc:
+                raise ValueError("Could not list staged files.") from exc
+            if result.returncode:
+                raise ValueError("Could not list staged files.")
+            self._staged_paths = {
+                item.decode("utf-8", errors="replace")
+                for item in result.stdout.split(b"\x00") if item
+            }
+        return self._staged_paths
 
     def read_file(
         self,
@@ -376,14 +448,8 @@ class RepoWorkspace:
                 skipped_large += 1
                 continue
             try:
-                safe_file = self.safe_path(relative)
-                if not safe_file.is_file():
-                    continue
-                data = safe_file.read_bytes()
-                if b"\x00" in data:
-                    continue
-                text = data.decode("utf-8")
-            except (OSError, UnicodeDecodeError, ValueError):
+                _, text = self._read_text(relative)
+            except (FileNotFoundError, OSError, UnicodeDecodeError, ValueError):
                 continue
 
             for line_number, line in enumerate(text.splitlines(), 1):
@@ -445,7 +511,7 @@ class RepoWorkspace:
         summaries: list[str] = []
         for relative, path in workflows:
             try:
-                text = self.safe_path(relative).read_text(encoding="utf-8")
+                _, text = self._read_text(relative)
                 data = yaml.safe_load(text) or {}
             except (OSError, UnicodeDecodeError, yaml.YAMLError, ValueError) as exc:
                 summaries.append(f"{relative}: could not parse YAML ({type(exc).__name__})")

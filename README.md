@@ -82,6 +82,8 @@ Target is required via `--repo` (public GitHub HTTPS URL) or `--path` (local dir
 - `--no-network-checks` (skip OSV.dev SCA and OpenSSF Scorecard HTTP lookups while still allowing Gemini)
 - `--no-history` / `--history-depth N` (toggle or bound git commit-history secret scanning, default `50`)
 - `--changed-since REF` (PR diff mode: audit only files changed since `REF`)
+- `--staged` (pre-commit mode: audit only files currently staged in git on local `--path`)
+- `--policy-file PATH` / `--no-policy` (load `.devops-audit.yml` policy config; auto-loaded on local `--path` only, never from untrusted `--repo` clones)
 - `--baseline PATH` / `--save-baseline PATH` (suppress legacy findings via stable fingerprints and fail only on net-new regressions)
 - `--sbom-output PATH` (export a CycloneDX 1.5 JSON SBOM from pinned dependencies)
 - `--fix` / `--dry-run` (apply or preview safe, idempotent fixes for GitHub Actions `permissions`, `actions/checkout` `persist-credentials: false`, and unsafe `yaml.load()` on local `--path` checkouts)
@@ -109,6 +111,7 @@ The report is UTF-8 JSON:
       "severity": "high",
       "file": "config.py",
       "line": 17,
+      "fingerprint": "0123456789abcdef",
       "description": "A credential is assigned directly in source.",
       "evidence": "The assignment contains a password value.",
       "recommendation": "Load credentials from an environment variable or secret store."
@@ -117,7 +120,7 @@ The report is UTF-8 JSON:
 }
 ```
 
-Allowed categories are `repository_hygiene`, `dependency_management`, `code_quality`, `testing`, `ci`, `security`, `configuration`, `collaboration`, and `build_release`. Severity is `critical`, `high`, `medium`, or `low`. `file` and `line` may be `null` for repository-wide absence findings. The evidence snippet used for validation is not included in the final report. A healthy repository can produce an empty `violations` list.
+Allowed categories are `repository_hygiene`, `dependency_management`, `code_quality`, `testing`, `ci`, `security`, `configuration`, `collaboration`, and `build_release`. Severity is `critical`, `high`, `medium`, or `low`. `file` and `line` may be `null` for repository-wide absence findings. The evidence snippet used for validation is not included in the final report. `fingerprint` is a stable identifier for baseline comparison; the value above is illustrative. A healthy repository can produce an empty `violations` list. Baselines saved before version 2 must be regenerated with `--save-baseline` so new findings at different locations cannot be suppressed by an old fingerprint.
 
 [`sample_report.json`](sample_report.json) is an authentic completed audit report for the public `abdullah-farooqi/Food_Delivery_App` repository.
 
@@ -130,13 +133,17 @@ Allowed categories are `repository_hygiene`, `dependency_management`, `code_qual
 | `src/devops_audit/agents.py` | Specialized agents (`ReconAgent`, `SecurityAgent`, `SupplyChainCIAgent`, `QualityTestAgent`, `CriticAgent`) and parallel orchestrator |
 | `src/devops_audit/checks.py` | Stage orchestration, HEAD secrets, core workflows, hygiene, `--changed-since` diff mode |
 | `src/devops_audit/scanners.py` | Entropy/compressibility secrets, git history secrets, deep CI (GHA `artipacked`/typosquat + GitLab), IaC, Python AST + JS/Go/Java SAST, OSV.dev SCA, CycloneDX 1.5 SBOM, OpenSSF Scorecard |
+| `src/devops_audit/cloud_scanners.py` | OIDC vs. static cloud credentials, SLSA provenance/signing checks, K8s hardening/limits, Helm, Argo CD/Flux GitOps, AWS CloudFormation, image digest pinning, policy banned actions |
+| `src/devops_audit/policy.py` | Data-only `.devops-audit.yml` policy loader (allowlists, severity overrides, required files, banned actions) |
+| `src/devops_audit/mcp_server.py` | Zero-dependency stdio MCP server (`devops-audit-mcp`) exposing 6 redacted tools to AI hosts |
 | `src/devops_audit/remediate.py` | Safe, idempotent `--fix` / `--dry-run` auto-remediations for local repositories |
 | `src/devops_audit/llm.py` | Gemini SDK setup, manual function calling, transient retries and model fallback |
 | `src/devops_audit/prompts.py` | Audit scope, evidence rules, precision and severity guidance |
 | `src/devops_audit/tools.py` | GitHub URL validation, safe clone, expanded redaction, read-only inspection tools |
 | `src/devops_audit/report.py` | Finding schema validation, filtering, JSON/SARIF/Markdown formatting |
 | `src/devops_audit/main.py` | Small reusable `generate_text(prompt)` helper for other Python code |
-| `action.yml` | Composite GitHub Action for automated PR/CI audits |
+| `action.yml` | Composite GitHub Action with `$GITHUB_STEP_SUMMARY`, SBOM, policy, and fallback support |
+| `.pre-commit-hooks.yaml` | Local `pre-commit` (`--staged`) and `pre-push` offline hooks |
 | `Dockerfile` / `docker-compose.yml` | Hardened multi-stage non-root container packaging |
 | `tests/` | Local tests; they mock provider calls and do not require a key or network |
 
@@ -151,6 +158,36 @@ The agent does not pre-run an inspection checklist. It gives the model a reposit
 - File findings require a prior `read_file`, a valid line if supplied, and a snippet found in the redacted file contents. Missing-file findings require a prior `list_files` call.
 - Remote properties such as branch protection are not inferred from local files. Optional files are not defects when an equivalent is present.
 - The cloned repository is never executed, installed, or modified.
+
+## MCP Server & AI IDE Hooks
+
+`devops-audit-mcp` exposes the deterministic scanners, diff audits, CycloneDX 1.5 SBOM export, policy checker, and confirmed safe auto-fixes over **zero-dependency stdio JSON-RPC 2.0** — your host AI agent (Claude Code, Antigravity, Cursor, Codex) provides the reasoning with **no extra `GEMINI_API_KEY` required**.
+
+```json
+{
+  "mcpServers": {
+    "devops-audit": {
+      "command": "devops-audit-mcp",
+      "args": ["--allowed-root", "/path/to/workspace"]
+    }
+  }
+}
+```
+
+| Tool | Purpose | Safety Guard |
+|---|---|---|
+| `audit_repo` | Full deterministic/cloud/IaC/SAST audit (`online=false` by default) | `--allowed-root` + `redact()` |
+| `audit_diff` | Fast audit on `staged` or `base_ref` changed files | `--allowed-root` + `redact()` |
+| `generate_sbom` | Inline CycloneDX 1.5 JSON or atomic write to `output_path` | `--allowed-root` on `path` & `output_path` |
+| `preview_fixes` | Unified-diff preview of safe auto-remediations | Strictly read-only |
+| `apply_fixes` | Apply safe idempotent auto-remediations | Requires `confirm: true` |
+| `check_policy` | Validate `.devops-audit.yml` (or explicit `policy_file`) | Data-only YAML schema check |
+
+For headless `pre-push` AI review outside an MCP host (while keeping `pre-commit` fast and offline via `.pre-commit-hooks.yaml`), run:
+
+```bash
+devops-audit --path . --mode multi --fallback-offline --changed-since @{upstream} --fail-on high
+```
 
 ## Docker / Container Usage
 

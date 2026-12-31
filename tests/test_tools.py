@@ -78,6 +78,13 @@ def test_safe_path_blocks_traversal_git_and_external_symlinks(
     (workspace.root / "escape.txt").symlink_to(external)
     with pytest.raises(ValueError, match="escapes"):
         workspace.safe_path("escape.txt")
+    git_dir = workspace.root / ".git"
+    git_dir.mkdir(exist_ok=True)
+    (git_dir / "config").write_text("[core]\n", encoding="utf-8")
+    (workspace.root / "git-config-link").symlink_to(".git/config")
+    with pytest.raises(ValueError, match=".git internals"):
+        workspace.safe_path("git-config-link")
+    assert workspace.read_file("git-config-link").startswith("Error:")
 
 
 def test_search_code_returns_redacted_snippets(workspace: RepoWorkspace) -> None:

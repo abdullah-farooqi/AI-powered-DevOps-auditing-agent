@@ -11,6 +11,8 @@ from typing import Any
 
 import yaml
 
+from .cloud_scanners import scan_cloud_ci_oidc, scan_cloud_iac_deep
+from .policy import AuditPolicy
 from .report import FindingStore
 from .scanners import (
     StageResult,
@@ -26,7 +28,6 @@ from .scanners import (
 )
 from .tools import (
     _SECRET_PATTERNS,
-    MAX_READ_BYTES,
     RepoWorkspace,
     redact,
     safe_git_command,
@@ -49,6 +50,8 @@ _UNTRUSTED_EVENT_INTERP = re.compile(
 
 def _active_files(workspace: RepoWorkspace) -> list[str]:
     """Return non-ignored repository-relative file paths when git metadata is valid."""
+    if workspace.staged_index:
+        return sorted(workspace._get_staged_paths(), key=str.casefold)
     if (workspace.root / ".git").exists():
         try:
             result = subprocess.run(
@@ -94,6 +97,29 @@ def get_changed_files(workspace: RepoWorkspace, base_ref: str) -> list[str]:
     if res.returncode != 0:
         detail = (res.stderr.decode("utf-8", errors="replace") or "git diff failed").strip()
         raise ValueError(f"Could not compute changed files against {ref}: {detail[:200]}")
+    return sorted(
+        {
+            item.decode("utf-8", errors="replace")
+            for item in res.stdout.split(b"\x00")
+            if item
+        },
+        key=str.casefold,
+    )
+
+
+def get_staged_files(workspace: RepoWorkspace) -> list[str]:
+    """Return repository-relative files staged in the git index."""
+    res = subprocess.run(
+        safe_git_command(workspace.root, "diff", "--cached", "--name-only", "-z", "--"),
+        cwd=workspace.root,
+        capture_output=True,
+        timeout=10,
+        check=False,
+        env={**os.environ, "GIT_TERMINAL_PROMPT": "0", "GIT_CONFIG_NOSYSTEM": "1"},
+    )
+    if res.returncode != 0:
+        detail = (res.stderr.decode("utf-8", errors="replace") or "git diff --cached failed").strip()
+        raise ValueError(f"Could not inspect staged files: {detail[:200]}")
     return sorted(
         {
             item.decode("utf-8", errors="replace")
@@ -242,12 +268,9 @@ def _check_workflows(
     found = 0
     for rel in workflows:
         try:
-            full = workspace.safe_path(rel)
-            if not full.is_file() or full.stat().st_size > MAX_READ_BYTES:
-                continue
-            raw_text = full.read_text(encoding="utf-8")
+            _, raw_text = workspace._read_text(rel)
             data = yaml.safe_load(raw_text)
-        except (OSError, UnicodeDecodeError, yaml.YAMLError, ValueError):
+        except (OSError, UnicodeDecodeError, yaml.YAMLError, ValueError, FileNotFoundError):
             continue
         if not isinstance(data, dict):
             continue
@@ -417,6 +440,7 @@ def _check_baseline_hygiene(
     recorded: list[str],
     *,
     skip_repo_wide: bool = False,
+    required_files: tuple[str, ...] = (),
 ) -> StageResult:
     started = time.monotonic()
     if skip_repo_wide:
@@ -530,6 +554,25 @@ def _check_baseline_hygiene(
             found += 1
             recorded.append("COLLAB-001 (no SECURITY.md)")
 
+    path_set = set(paths)
+    for req_file in required_files:
+        if req_file not in path_set:
+            status = findings.add(
+                {
+                    "rule_id": "HYG-004",
+                    "category": "repository_hygiene",
+                    "severity": "low",
+                    "file": None,
+                    "line": None,
+                    "description": f"Policy-required file '{req_file}' is missing from the repository.",
+                    "evidence": f"Repository file listing does not contain '{req_file}'.",
+                    "recommendation": f"Add '{req_file}' or update required_files in .devops-audit.yml.",
+                }
+            )
+            if status == "Finding recorded.":
+                found += 1
+                recorded.append(f"HYG-004 (missing {req_file})")
+
     return StageResult("hygiene", "findings" if found else "passed", int((time.monotonic() - started) * 1000), len(paths), found)
 
 
@@ -542,15 +585,25 @@ def run_all_stages(
     scan_history: bool = True,
     max_history_commits: int = 50,
     changed_since: str | None = None,
+    staged: bool = False,
+    policy: AuditPolicy | None = None,
 ) -> tuple[list[str], list[dict[str, Any]], dict[str, Any] | None]:
-    """Run all deterministic, IaC, SAST, supply-chain, and optional network stages."""
+    """Run all deterministic, cloud, IaC, SAST, supply-chain, and optional network stages."""
+    if staged:
+        workspace.staged_index = True
     all_paths = _active_files(workspace)
-    diff_mode = bool(changed_since)
-    if changed_since:
+    diff_mode = bool(changed_since or staged)
+    if staged:
+        changed = set(get_staged_files(workspace))
+        target_paths = [p for p in all_paths if p in changed]
+    elif changed_since:
         changed = set(get_changed_files(workspace, changed_since))
         target_paths = [p for p in all_paths if p in changed]
     else:
         target_paths = all_paths
+
+    banned_actions = set(policy.banned_actions) if policy else None
+    required_files = policy.required_files if policy else ()
 
     recorded: list[str] = []
     stages: list[StageResult] = [
@@ -563,11 +616,20 @@ def run_all_stages(
         ),
         _check_workflows(workspace, findings, target_paths, recorded),
         scan_ci_supply_chain(workspace, findings, target_paths, recorded),
+        scan_cloud_ci_oidc(workspace, findings, target_paths, recorded, banned_actions=banned_actions),
         scan_iac_configs(workspace, findings, target_paths, recorded),
+        scan_cloud_iac_deep(workspace, findings, target_paths, recorded),
         scan_python_ast_sast(workspace, findings, target_paths, recorded),
         scan_multilang_sast(workspace, findings, target_paths, recorded),
         scan_dependencies_osv(workspace, findings, target_paths, recorded, enabled=online_checks),
-        _check_baseline_hygiene(workspace, findings, all_paths, recorded, skip_repo_wide=diff_mode),
+        _check_baseline_hygiene(
+            workspace,
+            findings,
+            all_paths,
+            recorded,
+            skip_repo_wide=diff_mode,
+            required_files=required_files,
+        ),
     ]
     scorecard, sc_stage = fetch_openssf_scorecard(repository_url, enabled=online_checks)
     stages.append(sc_stage)

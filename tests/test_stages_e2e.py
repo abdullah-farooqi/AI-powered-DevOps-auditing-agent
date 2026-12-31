@@ -236,6 +236,76 @@ def test_osv_sca_and_openssf_scorecard_stages(
     assert sc2 is None
 
 
+def test_osv_uses_highest_severity_across_all_advisories(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "advisories"
+    root.mkdir()
+    (root / "requirements.txt").write_text("samplepkg==1.0\n", encoding="utf-8")
+
+    def fake_http(url: str, *, payload=None, timeout=8):
+        if url == scanners.OSV_BATCH_URL:
+            return {"results": [{"vulns": [{"id": "OSV-LOW"}, {"id": "OSV-CRITICAL"}]}]}
+        return {"database_specific": {"severity": "LOW" if url.endswith("OSV-LOW") else "CRITICAL"}}
+
+    monkeypatch.setattr(scanners, "_http_json", fake_http)
+    workspace = RepoWorkspace(root)
+    store = FindingStore(workspace)
+    stage = scanners.scan_dependencies_osv(workspace, store, ["requirements.txt"], [], enabled=True)
+    assert stage.status == "findings"
+    assert len(store.findings) == 1
+    assert store.findings[0]["severity"] == "critical"
+    assert "OSV-LOW" in store.findings[0]["evidence"]
+    assert "OSV-CRITICAL" in store.findings[0]["evidence"]
+
+
+def test_osv_unknown_advisory_severity_fails_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "unknown-severity"
+    root.mkdir()
+    (root / "requirements.txt").write_text("samplepkg==1.0\n", encoding="utf-8")
+
+    def fake_http(url: str, *, payload=None, timeout=8):
+        if url == scanners.OSV_BATCH_URL:
+            return {"results": [{"vulns": [{"id": "OSV-UNKNOWN"}]}]}
+        raise TimeoutError("advisory detail unavailable")
+
+    monkeypatch.setattr(scanners, "_http_json", fake_http)
+    workspace = RepoWorkspace(root)
+    store = FindingStore(workspace)
+    stage = scanners.scan_dependencies_osv(workspace, store, ["requirements.txt"], [], enabled=True)
+    assert stage.status == "error"
+    assert store.findings[0]["severity"] == "critical"
+
+
+def test_sbom_keeps_all_components_and_osv_batches_queries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "many-deps"
+    root.mkdir()
+    (root / "requirements.txt").write_text(
+        "".join(f"package-{i}==1.0\n" for i in range(201)), encoding="utf-8"
+    )
+    workspace = RepoWorkspace(root)
+    sbom = scanners.build_cyclonedx_sbom(workspace, "local:many-deps", ["requirements.txt"])
+    assert len(sbom["components"]) == 201
+    batch_sizes: list[int] = []
+
+    def fake_http(url: str, *, payload=None, timeout=8):
+        assert url == scanners.OSV_BATCH_URL
+        size = len(payload["queries"])
+        batch_sizes.append(size)
+        return {"results": [{} for _ in range(size)]}
+
+    monkeypatch.setattr(scanners, "_http_json", fake_http)
+    stage = scanners.scan_dependencies_osv(
+        workspace, FindingStore(workspace), ["requirements.txt"], [], enabled=True
+    )
+    assert stage.status == "passed"
+    assert batch_sizes == [200, 1]
+
+
 def test_baseline_ratchet_and_changed_since_diff_mode(tmp_path: Path) -> None:
     root = tmp_path / "ratchet"
     _init_git(root)

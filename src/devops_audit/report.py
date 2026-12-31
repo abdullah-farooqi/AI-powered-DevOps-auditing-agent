@@ -99,13 +99,18 @@ class FindingStore:
         *,
         ignore_rules: set[str] | None = None,
         categories: set[str] | None = None,
+        severity_overrides: dict[str, str] | None = None,
     ):
         self.workspace = workspace
         self.findings: list[dict[str, Any]] = []
-        self._finding_keys: set[tuple[str, str | None, int | None]] = set()
-        self._description_keys: set[tuple[str | None, str]] = set()
+        self._finding_keys: set[tuple[str, str | None, int | None, str | None]] = set()
         self._ignore_rules = {r.strip().upper() for r in ignore_rules} if ignore_rules else set()
         self._categories = {c.strip().lower() for c in categories} if categories else None
+        self._severity_overrides = (
+            {k.strip().upper(): v.strip().lower() for k, v in severity_overrides.items()}
+            if severity_overrides
+            else {}
+        )
 
     def add(self, candidate: dict[str, Any]) -> str:
         if not isinstance(candidate, dict):
@@ -159,6 +164,8 @@ class FindingStore:
             return "Finding ignored by rule filter."
         if self._categories is not None and category not in self._categories:
             return "Finding ignored by category filter."
+        if rule_id in self._severity_overrides:
+            severity = self._severity_overrides[rule_id]
         if file_name is not None and not isinstance(file_name, str):
             return "Error: file must be a repository-relative path or null."
         if line is not None and (type(line) is not int or line < 1):
@@ -178,6 +185,7 @@ class FindingStore:
                 return "Error: commit must be a 7-40 character hexadecimal SHA."
             commit = commit.strip().lower()
         normalized_file: str | None = None
+        anchor: str | None = None
         if file_name is None:
             if not self.workspace.root_listing_called:
                 return "Error: call list_files without a directory before reporting a repository-wide absence."
@@ -201,71 +209,42 @@ class FindingStore:
                 return f"Error: commit {commit} was not found in repository history."
         else:
             try:
-                full_path = self.workspace.safe_path(file_name)
+                self.workspace.safe_path(file_name)
                 normalized_file = self.workspace.normalize_relative_path(file_name)
             except ValueError as exc:
                 return f"Error: invalid finding path: {exc}"
             if normalized_file not in self.workspace.files_read:
                 return f"Error: read {normalized_file} first before reporting a finding in it."
-            if not full_path.is_file():
-                return f"Error: finding file does not exist: {normalized_file}"
             if not isinstance(snippet, str) or not snippet.strip():
                 return "Error: provide a short exact snippet for file-based findings."
             try:
-                raw_text = full_path.read_text(encoding="utf-8")
-            except (OSError, UnicodeDecodeError):
+                _, raw_text = self.workspace._read_text(normalized_file)
+            except (FileNotFoundError, ValueError, OSError):
                 return "Error: finding file could not be read as UTF-8 text."
             file_lines = raw_text.splitlines()
             if line is not None and line > len(file_lines):
                 return f"Error: line {line} is past the end of {normalized_file}."
-            safe_text = redact(raw_text)
-
-            cleaned_snippet = _clean_snippet(snippet)
-            norm_clean = _normalize_whitespace(cleaned_snippet)
-            norm_orig = _normalize_whitespace(snippet)
-            safe_norm = _normalize_whitespace(safe_text)
-            raw_norm = _normalize_whitespace(raw_text)
-
-            matches_file = (
-                norm_clean in safe_norm
-                or norm_orig in safe_norm
-                or norm_clean in raw_norm
-                or norm_orig in raw_norm
-                or norm_clean.strip(" ,;.") in safe_norm
-                or norm_orig.strip(" ,;.") in safe_norm
-            )
-            if not matches_file:
+            normalized_snippet = _normalize_whitespace(redact(_clean_snippet(snippet)))
+            if not normalized_snippet.strip(" ,;."):
                 return "Error: snippet was not found in the cited file near the reported line."
-
-            if line is not None:
-                snippet_lines = [l for l in cleaned_snippet.splitlines() if l.strip()]
-                snip_len = max(1, len(snippet_lines))
-                first = max(0, line - 15)
-                last = min(len(file_lines), line + snip_len + 15)
-                window_safe = _normalize_whitespace(redact("\n".join(file_lines[first:last])))
-                window_raw = _normalize_whitespace("\n".join(file_lines[first:last]))
-                matches_window = (
-                    norm_clean in window_safe
-                    or norm_orig in window_safe
-                    or norm_clean in window_raw
-                    or norm_orig in window_raw
-                    or norm_clean.strip(" ,;.") in window_safe
-                    or norm_orig.strip(" ,;.") in window_safe
+            snippet_lines = max(1, len(_clean_snippet(snippet).splitlines()))
+            matches = [
+                idx
+                for idx in range(1, len(file_lines) + 1)
+                if normalized_snippet in _normalize_whitespace(
+                    redact("\n".join(file_lines[idx - 1 : idx + snippet_lines]))
                 )
-                if not matches_window:
-                    for idx, f_line in enumerate(file_lines, 1):
-                        f_sub = _normalize_whitespace(redact("\n".join(file_lines[idx - 1 : idx + snip_len + 2])))
-                        if norm_clean in f_sub or (snippet_lines and _clean_snippet(snippet_lines[0]).strip() in f_line):
-                            line = idx
-                            break
-            elif file_lines:
-                snippet_lines = [l for l in cleaned_snippet.splitlines() if l.strip()]
-                snip_len = max(1, len(snippet_lines))
-                for idx, f_line in enumerate(file_lines, 1):
-                    f_sub = _normalize_whitespace(redact("\n".join(file_lines[idx - 1 : idx + snip_len + 2])))
-                    if norm_clean in f_sub or (snippet_lines and _clean_snippet(snippet_lines[0]).strip() in f_line):
-                        line = idx
-                        break
+            ]
+            if not matches:
+                return "Error: snippet was not found in the cited file near the reported line."
+            if line not in matches:
+                line = min(matches, key=lambda found_line: abs(found_line - (line or 1)))
+            anchor_line = _normalize_whitespace(redact(file_lines[line - 1]))
+            ordinal = sum(
+                _normalize_whitespace(redact(previous)) == anchor_line
+                for previous in file_lines[:line]
+            )
+            anchor = hashlib.sha256(f"{anchor_line}|{ordinal}".encode()).hexdigest()[:16]
 
         clean_finding: dict[str, Any] = {
             "rule_id": rule_id,
@@ -279,17 +258,14 @@ class FindingStore:
         }
         if commit is not None:
             clean_finding["commit"] = commit
+        if anchor is not None:
+            clean_finding["_anchor"] = anchor
 
-        finding_key = (rule_id, clean_finding["file"], line)
-        description_key = (
-            clean_finding["file"],
-            _normalize_whitespace(clean_finding["description"]).casefold(),
-        )
-        if finding_key in self._finding_keys or description_key in self._description_keys:
+        finding_key = (rule_id, clean_finding["file"], line, commit)
+        if finding_key in self._finding_keys:
             return "Duplicate finding ignored."
 
         self._finding_keys.add(finding_key)
-        self._description_keys.add(description_key)
         self.findings.append(clean_finding)
         return "Finding recorded."
 
@@ -321,8 +297,9 @@ def _sanitized_findings(
         item = {
             field: redact(value) if isinstance(value, str) else value
             for field, value in finding.items()
-            if include_source or field != "source"
+            if not field.startswith("_") and (include_source or field != "source")
         }
+        item["fingerprint"] = finding_fingerprint(finding)
         sanitized.append(item)
     return sanitized
 
@@ -332,11 +309,15 @@ _SCORE_DEDUCTIONS = {"critical": 25, "high": 12, "medium": 5, "low": 2}
 
 def finding_fingerprint(finding: dict[str, Any]) -> str:
     """Return a line-number-stable SHA-256 fingerprint for baseline ratcheting."""
+    explicit = finding.get("fingerprint")
+    if isinstance(explicit, str) and re.fullmatch(r"[0-9a-f]{16}", explicit):
+        return explicit
     parts = [
         str(finding.get("rule_id", "")).upper(),
         str(finding.get("category", "")).lower(),
         str(finding.get("file") or ""),
         _normalize_whitespace(str(finding.get("description", ""))).casefold(),
+        str(finding.get("_anchor") or finding.get("commit") or ""),
     ]
     return hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()[:16]
 
@@ -345,9 +326,22 @@ def load_baseline(path: str | Path) -> set[str]:
     """Load finding fingerprints from a baseline JSON file."""
     data = json.loads(Path(path).read_text(encoding="utf-8"))
     if isinstance(data, dict) and isinstance(data.get("fingerprints"), list):
-        return {str(item) for item in data["fingerprints"]}
+        if data.get("version") != 2:
+            raise ValueError("Legacy baseline fingerprints must be regenerated with --save-baseline.")
+        fingerprints = data["fingerprints"]
+        if any(not isinstance(item, str) or not re.fullmatch(r"[0-9a-f]{16}", item) for item in fingerprints):
+            raise ValueError("Baseline fingerprints must be 16-character lowercase hexadecimal strings.")
+        return set(fingerprints)
     if isinstance(data, dict) and isinstance(data.get("violations"), list):
-        return {finding_fingerprint(item) for item in data["violations"] if isinstance(item, dict)}
+        violations = data["violations"]
+        if any(
+            not isinstance(item, dict)
+            or not isinstance(item.get("fingerprint"), str)
+            or not re.fullmatch(r"[0-9a-f]{16}", item["fingerprint"])
+            for item in violations
+        ):
+            raise ValueError("Legacy JSON reports lack stable fingerprints; regenerate the report.")
+        return {item["fingerprint"] for item in violations}
     raise ValueError(f"Invalid baseline file format: {path}")
 
 
@@ -356,7 +350,7 @@ def save_baseline(findings: list[dict[str, Any]], path: str | Path) -> None:
     output = Path(path)
     output.parent.mkdir(parents=True, exist_ok=True)
     fps = sorted({finding_fingerprint(item) for item in findings})
-    payload = {"version": 1, "fingerprints": fps}
+    payload = {"version": 2, "fingerprints": fps}
     temporary_path: Path | None = None
     try:
         with tempfile.NamedTemporaryFile(
