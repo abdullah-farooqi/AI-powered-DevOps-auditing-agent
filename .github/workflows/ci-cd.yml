@@ -2,7 +2,7 @@ name: CI and Release
 
 on:
   push:
-    branches: [main]
+    branches: ["**"]
     tags: ["v*"]
   pull_request:
   workflow_dispatch:
@@ -40,6 +40,7 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           python -m pip install -r requirements.txt
+          python -m pip install --no-deps -e .
 
       - name: Run Ruff
         run: ruff check .
@@ -47,14 +48,25 @@ jobs:
       - name: Run tests
         run: python -m pytest -q tests
 
-      - name: Run offline self-audit
-        run: PYTHONPATH=src python -m devops_audit --path . --offline --format sarif --output /tmp/self-audit.sarif --fail-on high
+      - name: Run offline self-audit and SBOM export
+        run: >-
+          devops-audit --path . --mode offline
+          --format sarif --output /tmp/self-audit.sarif
+          --sbom-output /tmp/sbom.cdx.json
+          --fail-on high
 
-      - name: Validate Dockerfile syntax (when docker available)
+      - name: Build and smoke-test hardened Docker image
         if: matrix.python-version == '3.12'
         run: |
           if command -v docker >/dev/null 2>&1; then
+            docker compose config -q
             docker build --target runtime -t devops-audit-agent:ci .
+            docker run --rm --read-only --tmpfs /tmp --cap-drop ALL \
+              --security-opt no-new-privileges:true \
+              -v "$PWD:/workspace:ro" \
+              devops-audit-agent:ci \
+              --path /workspace --mode offline --format markdown \
+              --output /tmp/docker-report.md --fail-on high
           fi
 
   release:
