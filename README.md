@@ -82,6 +82,8 @@ Target is required via `--repo` (public GitHub HTTPS URL) or `--path` (local dir
 - `--no-history` / `--history-depth N` (toggle or bound git commit-history secret scanning, default `50`)
 - `--changed-since REF` (PR diff mode: audit only files changed since `REF`)
 - `--baseline PATH` / `--save-baseline PATH` (suppress legacy findings via stable fingerprints and fail only on net-new regressions)
+- `--sbom-output PATH` (export a CycloneDX 1.5 JSON SBOM from pinned dependencies)
+- `--fix` / `--dry-run` (apply or preview safe, idempotent fixes for GitHub Actions `permissions`, `actions/checkout` `persist-credentials: false`, and unsafe `yaml.load()` on local `--path` checkouts)
 - `--fail-on {critical,high,medium,low}` (exit with code `3` when findings meet or exceed this severity)
 - `--ignore-rules SEC-006,HYG-001` (comma-separated rule IDs to suppress)
 - `--categories security,ci` (comma-separated category allowlist)
@@ -126,7 +128,8 @@ Allowed categories are `repository_hygiene`, `dependency_management`, `code_qual
 | `agent_loop.py` | Single-agent loop and dispatcher into multi-agent orchestration |
 | `agents.py` | Specialized agents (`ReconAgent`, `SecurityAgent`, `SupplyChainCIAgent`, `QualityTestAgent`, `CriticAgent`) and parallel orchestrator |
 | `checks.py` | Stage orchestration, HEAD secrets, core workflows, hygiene, `--changed-since` diff mode |
-| `scanners.py` | Entropy secrets, git history secrets, deep CI (GHA + GitLab), IaC, Python AST SAST, OSV.dev SCA, OpenSSF Scorecard |
+| `scanners.py` | Entropy/compressibility secrets, git history secrets, deep CI (GHA `artipacked`/typosquat + GitLab), IaC, Python AST + JS/Go/Java SAST, OSV.dev SCA, CycloneDX 1.5 SBOM, OpenSSF Scorecard |
+| `remediate.py` | Safe, idempotent `--fix` / `--dry-run` auto-remediations for local repositories |
 | `llm.py` | Gemini SDK setup, manual function calling, transient retries and model fallback |
 | `prompts.py` | Audit scope, evidence rules, precision and severity guidance |
 | `tools.py` | GitHub URL validation, safe clone, expanded redaction, read-only inspection tools |

@@ -13,7 +13,9 @@ from pathlib import Path
 from dotenv import load_dotenv
 
 from agent_loop import AuditResult, run_agent_loop
+from checks import _active_files
 from llm import LLMError
+from remediate import apply_safe_fixes
 from report import (
     CATEGORIES,
     OUTPUT_FORMATS,
@@ -24,6 +26,7 @@ from report import (
     save_baseline,
     write_report,
 )
+from scanners import write_cyclonedx_sbom
 from tools import (
     CloneError,
     RepoWorkspace,
@@ -115,6 +118,20 @@ def _parser(default_max_steps: int = 25) -> argparse.ArgumentParser:
         help="Write current finding fingerprints to this baseline JSON file",
     )
     parser.add_argument(
+        "--sbom-output",
+        help="Optional path to export a CycloneDX 1.5 JSON SBOM from pinned dependencies",
+    )
+    parser.add_argument(
+        "--fix",
+        action="store_true",
+        help="Apply safe, deterministic auto-remediations to a local --path before auditing",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Preview unified diffs for --fix without modifying files",
+    )
+    parser.add_argument(
         "--fail-on",
         choices=sorted(SEVERITIES),
         help="Exit with code 3 when any finding meets or exceeds this severity",
@@ -171,6 +188,10 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--timeout-seconds must be between 1 and 600")
     if args.history_depth < 1:
         parser.error("--history-depth must be a positive integer")
+    if (args.fix or args.dry_run) and not args.path:
+        parser.error("--fix and --dry-run are only supported with --path (local repositories)")
+    if args.dry_run and not args.fix:
+        parser.error("--dry-run requires --fix")
 
     baseline_fps: set[str] | None = None
     if args.baseline:
@@ -243,17 +264,39 @@ def main(argv: list[str] | None = None) -> int:
                     timeout_seconds=max(1, int(remaining)),
                     **loop_kwargs,
                 )
+                if args.sbom_output:
+                    sbom_count = write_cyclonedx_sbom(
+                        workspace, repository_label, _active_files(workspace), args.sbom_output
+                    )
+                    log_progress(f"CycloneDX SBOM written to {args.sbom_output} ({sbom_count} component(s)).")
         else:
             local_root = Path(args.path).resolve(strict=True)
             if not local_root.is_dir():
                 raise ValueError(f"--path must be an existing directory: {args.path}")
             workspace = RepoWorkspace(local_root, ignore_local_caches=True)
+            if args.fix:
+                fix_result = apply_safe_fixes(workspace, dry_run=args.dry_run)
+                mode_word = "Would apply" if args.dry_run else "Applied"
+                if fix_result["applied"]:
+                    log_progress(f"{mode_word} {len(fix_result['applied'])} safe fix(es):")
+                    for note in fix_result["applied"]:
+                        log_progress(f"  * {note}")
+                    if args.dry_run:
+                        for diff in fix_result["diffs"]:
+                            print(diff, end="")
+                else:
+                    log_progress("No safe auto-remediations needed.")
             result = run_agent_loop(
                 workspace,
                 repository_label,
                 timeout_seconds=args.timeout_seconds,
                 **loop_kwargs,
             )
+            if args.sbom_output:
+                sbom_count = write_cyclonedx_sbom(
+                    workspace, repository_label, _active_files(workspace), args.sbom_output
+                )
+                log_progress(f"CycloneDX SBOM written to {args.sbom_output} ({sbom_count} component(s)).")
 
         score = result.score or compute_health_score(result.findings)
         write_report(

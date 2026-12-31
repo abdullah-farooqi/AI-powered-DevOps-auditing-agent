@@ -21,6 +21,7 @@ from scanners import (
     scan_entropy_secrets,
     scan_git_history_secrets,
     scan_iac_configs,
+    scan_multilang_sast,
     scan_python_ast_sast,
 )
 from tools import (
@@ -478,6 +479,57 @@ def _check_baseline_hygiene(
         if status == "Finding recorded.":
             found += 1
             recorded.append("TEST-002 (no tests)")
+
+    lower_paths = {p.casefold() for p in paths}
+    has_manifest = any(
+        name in {"requirements.txt", "pyproject.toml", "package.json", "go.mod", "cargo.toml"}
+        for name in names
+    )
+    has_updater = any(
+        p in lower_paths
+        for p in (
+            ".github/dependabot.yml",
+            ".github/dependabot.yaml",
+            "renovate.json",
+            ".github/renovate.json",
+        )
+    )
+    if has_manifest and not has_updater:
+        status = findings.add(
+            {
+                "rule_id": "HYG-003",
+                "category": "repository_hygiene",
+                "severity": "low",
+                "file": None,
+                "line": None,
+                "description": "Repository has dependency manifests but no automated update config (Dependabot/Renovate).",
+                "evidence": "No .github/dependabot.yml or renovate.json found alongside project manifests.",
+                "recommendation": "Add .github/dependabot.yml or renovate.json to keep dependencies and actions patched.",
+            }
+        )
+        if status == "Finding recorded.":
+            found += 1
+            recorded.append("HYG-003 (no dependency updater)")
+
+    has_ci = any(p.startswith(".github/workflows/") for p in paths)
+    has_security_md = "security.md" in names or ".github/security.md" in lower_paths
+    if has_ci and not has_security_md:
+        status = findings.add(
+            {
+                "rule_id": "COLLAB-001",
+                "category": "collaboration",
+                "severity": "low",
+                "file": None,
+                "line": None,
+                "description": "Repository has CI workflows but no SECURITY.md vulnerability disclosure policy.",
+                "evidence": "Neither SECURITY.md nor .github/SECURITY.md was found.",
+                "recommendation": "Add a SECURITY.md describing supported versions and how to report vulnerabilities privately.",
+            }
+        )
+        if status == "Finding recorded.":
+            found += 1
+            recorded.append("COLLAB-001 (no SECURITY.md)")
+
     return StageResult("hygiene", "findings" if found else "passed", int((time.monotonic() - started) * 1000), len(paths), found)
 
 
@@ -513,6 +565,7 @@ def run_all_stages(
         scan_ci_supply_chain(workspace, findings, target_paths, recorded),
         scan_iac_configs(workspace, findings, target_paths, recorded),
         scan_python_ast_sast(workspace, findings, target_paths, recorded),
+        scan_multilang_sast(workspace, findings, target_paths, recorded),
         scan_dependencies_osv(workspace, findings, target_paths, recorded, enabled=online_checks),
         _check_baseline_hygiene(workspace, findings, all_paths, recorded, skip_repo_wide=diff_mode),
     ]

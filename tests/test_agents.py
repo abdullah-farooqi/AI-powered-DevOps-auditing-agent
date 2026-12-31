@@ -36,6 +36,7 @@ def test_multi_agent_parallel_orchestration_dedup_and_tool_scoping(
     wf = root / ".github" / "workflows" / "ci.yml"
     wf.parent.mkdir(parents=True)
     (root / "README.md").write_text("# Demo\n", encoding="utf-8")
+    (root / "SECURITY.md").write_text("# Security\nReport privately.\n", encoding="utf-8")
     (root / ".gitignore").write_text(".env\n", encoding="utf-8")
     (root / "app.py").write_text("def greet():\n    return 'hi'\n", encoding="utf-8")
     (root / "tests").mkdir()

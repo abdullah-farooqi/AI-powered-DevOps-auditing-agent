@@ -32,6 +32,7 @@ py-modules = [
     "llm",
     "main",
     "prompts",
+    "remediate",
     "report",
     "scanners",
     "tools",

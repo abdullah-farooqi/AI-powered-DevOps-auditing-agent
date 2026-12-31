@@ -8,11 +8,15 @@ import math
 import os
 import re
 import subprocess
+import tempfile
 import time
 import urllib.error
 import urllib.request
+import uuid
+import zlib
 from collections import Counter
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -61,6 +65,41 @@ _SENSITIVE_PORTS = re.compile(r"\b(?:22|3389|5432|3306|27017|6379)\b")
 _PY_REQ_PIN = re.compile(r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)\s*(?:\[[^\]]+\])?\s*==\s*([A-Za-z0-9._+-]+)")
 _GO_REQ = re.compile(r"^\s*([A-Za-z0-9._/-]+)\s+v([0-9][A-Za-z0-9._+-]*)\s*(?://.*)?$")
 _DOCKER_SECRET = re.compile(r"(?i)^\s*(?:ENV|ARG)\s+[A-Z0-9_]*(?:SECRET|TOKEN|PASSWORD|PASSWD|API_KEY|PRIVATE_KEY)[A-Z0-9_]*\s*[=\s]+\S+")
+_TRUSTED_ACTION_ORGS = (
+    "actions",
+    "github",
+    "docker",
+    "aws-actions",
+    "azure",
+    "google-github-actions",
+    "pypa",
+    "softprops",
+    "hashicorp",
+    "aquasecurity",
+)
+_MULTILANG_RULES: dict[str, tuple[tuple[str, str, str, re.Pattern[str]], ...]] = {
+    "js": (
+        ("SEC-028", "high", "Dynamic code execution via eval()/new Function() in JS/TS.", re.compile(r"\b(?:eval|new\s+Function)\s*\(")),
+        ("SEC-028", "high", "DOM XSS sink (dangerouslySetInnerHTML / innerHTML assignment).", re.compile(r"dangerouslySetInnerHTML|\.innerHTML\s*=")),
+        ("SEC-028", "high", "Shell execution via child_process.exec() risks command injection.", re.compile(r"\b(?:child_process\.)?exec(?:Sync)?\s*\(")),
+        ("SEC-028", "high", "TLS verification disabled via rejectUnauthorized: false.", re.compile(r"\brejectUnauthorized\s*:\s*false\b")),
+    ),
+    "go": (
+        ("SEC-029", "high", "TLS verification disabled via InsecureSkipVerify: true.", re.compile(r"\bInsecureSkipVerify\s*:\s*true\b")),
+        ("SEC-029", "medium", "Weak cryptographic hash (md5/sha1) used in Go code.", re.compile(r"\b(?:md5|sha1)\.New\s*\(")),
+        ("SEC-029", "high", "Shell command invocation via exec.Command('sh', '-c', ...).", re.compile(r'exec\.Command\s*\(\s*"(?:ba)?sh"\s*,\s*"-c"')),
+    ),
+    "java": (
+        ("SEC-030", "high", "OS command execution via Runtime.getRuntime().exec().", re.compile(r"Runtime\.getRuntime\s*\(\s*\)\.exec\s*\(")),
+        ("SEC-030", "high", "Unsafe Java deserialization via ObjectInputStream.", re.compile(r"\bnew\s+ObjectInputStream\s*\(")),
+        ("SEC-030", "high", "TLS hostname verification disabled via ALLOW_ALL_HOSTNAME_VERIFIER.", re.compile(r"\bALLOW_ALL_HOSTNAME_VERIFIER\b")),
+    ),
+}
+_EXT_TO_LANG = {
+    ".js": "js", ".jsx": "js", ".ts": "js", ".tsx": "js", ".mjs": "js", ".cjs": "js",
+    ".go": "go",
+    ".java": "java",
+}
 
 
 @dataclass
@@ -102,11 +141,48 @@ def shannon_entropy(value: str) -> float:
     return -sum((count / length) * math.log2(count / length) for count in counts.values())
 
 
+def _compression_ratio(value: str) -> float:
+    """Estimate randomness via zlib ratio (low ratio catches repetitive false positives)."""
+    raw = value.encode("utf-8")
+    if not raw:
+        return 0.0
+    return len(zlib.compress(raw, level=9)) / len(raw)
+
+
+def _edit_distance(a: str, b: str) -> int:
+    if a == b:
+        return 0
+    if abs(len(a) - len(b)) > 2:
+        return 3
+    prev = list(range(len(b) + 1))
+    for i, ch_a in enumerate(a, 1):
+        curr = [i]
+        for j, ch_b in enumerate(b, 1):
+            cost = 0 if ch_a == ch_b else 1
+            curr.append(min(curr[-1] + 1, prev[j] + 1, prev[j - 1] + cost))
+        prev = curr
+    return prev[-1]
+
+
+def _suspected_typosquat_org(uses: str) -> str | None:
+    if "/" not in uses:
+        return None
+    owner = uses.split("/", 1)[0].strip().lower()
+    if owner in _TRUSTED_ACTION_ORGS or len(owner) < 5:
+        return None
+    for trusted in _TRUSTED_ACTION_ORGS:
+        if _edit_distance(owner, trusted) == 1:
+            return trusted
+    return None
+
+
 def _is_likely_placeholder(value: str) -> bool:
     lower = value.casefold()
     if any(marker in lower for marker in _PLACEHOLDER_MARKERS):
         return True
     if _UUID.fullmatch(value) or _HEX_40.fullmatch(value):
+        return True
+    if len(value) >= 24 and _compression_ratio(value) < 0.72:
         return True
     return bool(value.startswith(("http://", "https://", "/", "./", "${", "{{")))
 
@@ -434,6 +510,33 @@ def scan_ci_supply_chain(
                     ):
                         found += 1
                         recorded.append(f"SEC-011 ({rel}:{loc[0]})")
+                if isinstance(uses, str) and uses.startswith("actions/checkout@"):
+                    step_with = step.get("with", {})
+                    persisted = step_with.get("persist-credentials") if isinstance(step_with, dict) else None
+                    if persisted is not False:
+                        loc = _find_line(lines, uses)
+                        if loc and _record_file(
+                            workspace, findings, rule_id="SEC-026", category="security", severity="medium",
+                            file_path=rel, line=loc[0], snippet=loc[1],
+                            description="actions/checkout does not set 'persist-credentials: false'.",
+                            evidence="Default checkout persists GITHUB_TOKEN inside .git/config (artipacked risk).",
+                            recommendation="Add 'with: persist-credentials: false' to actions/checkout steps.",
+                        ):
+                            found += 1
+                            recorded.append(f"SEC-026 ({rel}:{loc[0]})")
+                if isinstance(uses, str) and not uses.startswith(("./", "docker://")):
+                    lookalike = _suspected_typosquat_org(uses)
+                    if lookalike:
+                        loc = _find_line(lines, uses)
+                        if loc and _record_file(
+                            workspace, findings, rule_id="SEC-027", category="security", severity="high",
+                            file_path=rel, line=loc[0], snippet=loc[1],
+                            description=f"Action '{uses}' uses an owner name very similar to '{lookalike}' (possible typosquat).",
+                            evidence="Owner segment is edit-distance 1 from a well-known GitHub Actions organization.",
+                            recommendation=f"Verify whether you intended '{lookalike}/...' and pin the authentic action by full commit SHA.",
+                        ):
+                            found += 1
+                            recorded.append(f"SEC-027 ({rel}:{loc[0]})")
 
     return StageResult("ci_supply_chain", "findings" if found else "passed", int((time.monotonic() - started) * 1000), len(ci_files), found)
 
@@ -758,6 +861,100 @@ def scan_python_ast_sast(
                     recorded.append(f"CFG-002 ({rel}:{line_no})")
 
     return StageResult("sast_python_ast", "findings" if found else "passed", int((time.monotonic() - started) * 1000), checked, found)
+
+
+def scan_multilang_sast(
+    workspace: RepoWorkspace,
+    findings: FindingStore,
+    paths: list[str],
+    recorded: list[str],
+) -> StageResult:
+    """Lightweight comment-aware SAST rules for JS/TS, Go, and Java."""
+    started = time.monotonic()
+    checked = 0
+    found = 0
+    for rel in paths:
+        if is_test_path(rel):
+            continue
+        lang = _EXT_TO_LANG.get(Path(rel).suffix.casefold())
+        if lang is None:
+            continue
+        text = _read_text(workspace, rel)
+        if text is None:
+            continue
+        checked += 1
+        rules = _MULTILANG_RULES[lang]
+        for line_no, raw in enumerate(text.splitlines(), 1):
+            stripped = raw.strip()
+            if not stripped or stripped.startswith(("//", "/*", "*")):
+                continue
+            for rule_id, severity, description, pattern in rules:
+                if pattern.search(stripped) and _record_file(
+                    workspace, findings, rule_id=rule_id, category="security", severity=severity,
+                    file_path=rel, line=line_no, snippet=stripped,
+                    description=description,
+                    evidence=f"Matched {lang.upper()} security rule {rule_id}.",
+                    recommendation="Replace with a safer API, strict input escaping/parameterization, or verified TLS.",
+                ):
+                    found += 1
+                    recorded.append(f"{rule_id} ({rel}:{line_no})")
+                    break
+    return StageResult("sast_multilang", "findings" if found else "passed", int((time.monotonic() - started) * 1000), checked, found)
+
+
+def build_cyclonedx_sbom(
+    workspace: RepoWorkspace,
+    repository_url: str,
+    paths: list[str],
+) -> dict[str, Any]:
+    """Generate a CycloneDX 1.5 JSON SBOM from pinned repository dependencies."""
+    deps = _extract_pinned_dependencies(workspace, paths)
+    components = [
+        {
+            "type": "library",
+            "name": dep["name"],
+            "version": dep["version"],
+            "purl": dep["purl"],
+            "bom-ref": dep["purl"],
+            "properties": [{"name": "devops-audit:source", "value": dep["file"]}],
+        }
+        for dep in deps
+    ]
+    return {
+        "bomFormat": "CycloneDX",
+        "specVersion": "1.5",
+        "serialNumber": f"urn:uuid:{uuid.uuid4()}",
+        "version": 1,
+        "metadata": {
+            "timestamp": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+            "tools": [{"vendor": "devops-audit-agent", "name": "devops-audit", "version": "1.0.0"}],
+            "component": {"type": "application", "name": redact(repository_url)},
+        },
+        "components": components,
+    }
+
+
+def write_cyclonedx_sbom(
+    workspace: RepoWorkspace,
+    repository_url: str,
+    paths: list[str],
+    output_path: str | Path,
+) -> int:
+    """Write a CycloneDX 1.5 SBOM atomically and return the component count."""
+    sbom = build_cyclonedx_sbom(workspace, repository_url, paths)
+    out = Path(output_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    tmp: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=out.parent, delete=False) as handle:
+            tmp = Path(handle.name)
+            json.dump(sbom, handle, indent=2)
+            handle.write("\n")
+        os.replace(tmp, out)
+    finally:
+        if tmp is not None and tmp.exists():
+            tmp.unlink()
+    return len(sbom["components"])
 
 
 def _extract_pinned_dependencies(workspace: RepoWorkspace, paths: list[str]) -> list[dict[str, Any]]:
