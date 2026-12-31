@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from tools import RepoWorkspace
+from devops_audit.tools import RepoWorkspace
 
 
 @pytest.fixture

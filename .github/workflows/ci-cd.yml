@@ -48,7 +48,7 @@ jobs:
         run: python -m pytest -q tests
 
       - name: Run offline self-audit
-        run: python agent.py --path . --offline --format sarif --output /tmp/self-audit.sarif --fail-on high
+        run: PYTHONPATH=src python -m devops_audit --path . --offline --format sarif --output /tmp/self-audit.sarif --fail-on high
 
       - name: Validate Dockerfile syntax (when docker available)
         if: matrix.python-version == '3.12'

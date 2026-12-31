@@ -12,11 +12,11 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 
-from agent_loop import AuditResult, run_agent_loop
-from checks import _active_files
-from llm import LLMError
-from remediate import apply_safe_fixes
-from report import (
+from .checks import _active_files
+from .llm import LLMError
+from .loop import AuditResult, run_agent_loop
+from .remediate import apply_safe_fixes
+from .report import (
     CATEGORIES,
     OUTPUT_FORMATS,
     SEVERITIES,
@@ -26,8 +26,8 @@ from report import (
     save_baseline,
     write_report,
 )
-from scanners import write_cyclonedx_sbom
-from tools import (
+from .scanners import write_cyclonedx_sbom
+from .tools import (
     CloneError,
     RepoWorkspace,
     clone_public_repo,

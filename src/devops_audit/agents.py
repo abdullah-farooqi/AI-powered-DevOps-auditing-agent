@@ -10,17 +10,17 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from typing import Any
 
-import llm
-from agent_loop import (
+from . import llm
+from .checks import run_all_stages
+from .loop import (
     FINISH_TOOL_SCHEMA,
     MAX_TOOL_RESULT_CHARS,
     AuditResult,
     _compact_messages,
     _tool_result_for_context,
 )
-from checks import run_all_stages
-from prompts import AUDIT_SYSTEM_PROMPT
-from report import (
+from .prompts import AUDIT_SYSTEM_PROMPT
+from .report import (
     REPORT_TOOL_SCHEMA,
     SEVERITY_RANK,
     FindingStore,
@@ -28,7 +28,7 @@ from report import (
     compute_health_score,
     filter_against_baseline,
 )
-from tools import INSPECTION_TOOL_SCHEMAS, RepositoryTools, RepoWorkspace, redact
+from .tools import INSPECTION_TOOL_SCHEMAS, RepositoryTools, RepoWorkspace, redact
 
 
 @dataclass(frozen=True)

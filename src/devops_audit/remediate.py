@@ -12,9 +12,9 @@ from typing import Any
 
 import yaml
 
-from checks import _active_files
-from scanners import is_test_path
-from tools import RepoWorkspace
+from .checks import _active_files
+from .scanners import is_test_path
+from .tools import RepoWorkspace
 
 _WRITE_ALL_RE = re.compile(r"^permissions:\s*write-all\s*$", re.MULTILINE)
 _YAML_LOAD_RE = re.compile(r"\byaml\.load\s*\(([^(),\n]+)\)")

@@ -122,21 +122,21 @@ Allowed categories are `repository_hygiene`, `dependency_management`, `code_qual
 
 ## Architecture
 
-| File | Responsibility |
+| Path | Responsibility |
 |---|---|
-| `agent.py` | CLI (`--repo`/`--path`, `--format`, `--offline`, `--fail-on`), clone lifecycle, output |
-| `agent_loop.py` | Single-agent loop and dispatcher into multi-agent orchestration |
-| `agents.py` | Specialized agents (`ReconAgent`, `SecurityAgent`, `SupplyChainCIAgent`, `QualityTestAgent`, `CriticAgent`) and parallel orchestrator |
-| `checks.py` | Stage orchestration, HEAD secrets, core workflows, hygiene, `--changed-since` diff mode |
-| `scanners.py` | Entropy/compressibility secrets, git history secrets, deep CI (GHA `artipacked`/typosquat + GitLab), IaC, Python AST + JS/Go/Java SAST, OSV.dev SCA, CycloneDX 1.5 SBOM, OpenSSF Scorecard |
-| `remediate.py` | Safe, idempotent `--fix` / `--dry-run` auto-remediations for local repositories |
-| `llm.py` | Gemini SDK setup, manual function calling, transient retries and model fallback |
-| `prompts.py` | Audit scope, evidence rules, precision and severity guidance |
-| `tools.py` | GitHub URL validation, safe clone, expanded redaction, read-only inspection tools |
-| `report.py` | Finding schema validation, filtering, JSON/SARIF/Markdown formatting |
+| `src/devops_audit/cli.py` | CLI (`--repo`/`--path`, `--mode`, `--format`, `--fix`, `--sbom-output`, `--fail-on`) |
+| `src/devops_audit/loop.py` | Single-agent loop and dispatcher into multi-agent orchestration |
+| `src/devops_audit/agents.py` | Specialized agents (`ReconAgent`, `SecurityAgent`, `SupplyChainCIAgent`, `QualityTestAgent`, `CriticAgent`) and parallel orchestrator |
+| `src/devops_audit/checks.py` | Stage orchestration, HEAD secrets, core workflows, hygiene, `--changed-since` diff mode |
+| `src/devops_audit/scanners.py` | Entropy/compressibility secrets, git history secrets, deep CI (GHA `artipacked`/typosquat + GitLab), IaC, Python AST + JS/Go/Java SAST, OSV.dev SCA, CycloneDX 1.5 SBOM, OpenSSF Scorecard |
+| `src/devops_audit/remediate.py` | Safe, idempotent `--fix` / `--dry-run` auto-remediations for local repositories |
+| `src/devops_audit/llm.py` | Gemini SDK setup, manual function calling, transient retries and model fallback |
+| `src/devops_audit/prompts.py` | Audit scope, evidence rules, precision and severity guidance |
+| `src/devops_audit/tools.py` | GitHub URL validation, safe clone, expanded redaction, read-only inspection tools |
+| `src/devops_audit/report.py` | Finding schema validation, filtering, JSON/SARIF/Markdown formatting |
+| `src/devops_audit/main.py` | Small reusable `generate_text(prompt)` helper for other Python code |
 | `action.yml` | Composite GitHub Action for automated PR/CI audits |
 | `Dockerfile` / `docker-compose.yml` | Hardened multi-stage non-root container packaging |
-| `main.py` | Small reusable `generate_text(prompt)` helper for other Python code |
 | `tests/` | Local tests; they mock provider calls and do not require a key or network |
 
 The agent does not pre-run an inspection checklist. It gives the model a repository-ready message and tool schemas, then executes the selected tool calls itself. Automatic SDK function execution is disabled. Tool output is capped and redacted before it returns to the model.

@@ -11,8 +11,8 @@ from typing import Any
 
 import yaml
 
-from report import FindingStore
-from scanners import (
+from .report import FindingStore
+from .scanners import (
     StageResult,
     fetch_openssf_scorecard,
     is_test_path,
@@ -24,7 +24,7 @@ from scanners import (
     scan_multilang_sast,
     scan_python_ast_sast,
 )
-from tools import (
+from .tools import (
     _SECRET_PATTERNS,
     MAX_READ_BYTES,
     RepoWorkspace,

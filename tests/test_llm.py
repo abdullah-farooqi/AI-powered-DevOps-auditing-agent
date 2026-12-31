@@ -5,8 +5,8 @@ from types import SimpleNamespace
 import pytest
 from google.genai import types
 
-import llm
-from llm import LLMError, chat
+from devops_audit import llm
+from devops_audit.llm import LLMError, chat
 
 
 def _response_with_call():

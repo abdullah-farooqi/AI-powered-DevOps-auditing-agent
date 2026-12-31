@@ -5,9 +5,9 @@ from pathlib import Path
 
 import pytest
 
-import agent
-from agent_loop import AuditResult
-from llm import LLMError
+from devops_audit import cli as agent
+from devops_audit.llm import LLMError
+from devops_audit.loop import AuditResult
 
 
 def test_cli_requires_repo_and_output() -> None:

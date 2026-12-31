@@ -3,9 +3,9 @@ from __future__ import annotations
 import subprocess
 from pathlib import Path
 
-from checks import run_deterministic_checks
-from report import FindingStore
-from tools import RepoWorkspace
+from devops_audit.checks import run_deterministic_checks
+from devops_audit.report import FindingStore
+from devops_audit.tools import RepoWorkspace
 
 
 def test_deterministic_checks_catch_env_secrets_workflows_and_hygiene(

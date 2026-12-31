@@ -5,11 +5,10 @@ from pathlib import Path
 
 import pytest
 
-import agent_loop
-import agents
-import llm
-from llm import LLMError, LLMReply, ToolCall
-from tools import RepoWorkspace
+from devops_audit import agents, llm
+from devops_audit import loop as agent_loop
+from devops_audit.llm import LLMError, LLMReply, ToolCall
+from devops_audit.tools import RepoWorkspace
 
 
 class _DummyClient:

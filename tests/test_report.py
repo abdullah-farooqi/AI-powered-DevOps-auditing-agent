@@ -3,14 +3,14 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from report import (
+from devops_audit.report import (
     FindingStore,
     exceeds_severity_threshold,
     format_markdown_report,
     format_sarif_report,
     write_report,
 )
-from tools import RepoWorkspace
+from devops_audit.tools import RepoWorkspace
 
 
 def _finding(**overrides):

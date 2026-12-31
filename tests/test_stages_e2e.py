@@ -6,11 +6,16 @@ from pathlib import Path
 
 import pytest
 
-import agent
-import scanners
-from checks import run_all_stages
-from report import FindingStore, compute_health_score, load_baseline, save_baseline
-from tools import RepoWorkspace
+from devops_audit import cli as agent
+from devops_audit import scanners
+from devops_audit.checks import run_all_stages
+from devops_audit.report import (
+    FindingStore,
+    compute_health_score,
+    load_baseline,
+    save_baseline,
+)
+from devops_audit.tools import RepoWorkspace
 
 
 def _git(root: Path, *args: str) -> None:

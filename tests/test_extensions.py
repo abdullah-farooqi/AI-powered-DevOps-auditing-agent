@@ -6,12 +6,12 @@ from pathlib import Path
 import pytest
 import yaml
 
-import agent
-from checks import run_all_stages
-from remediate import apply_safe_fixes
-from report import FindingStore
-from scanners import _is_likely_placeholder
-from tools import RepoWorkspace
+from devops_audit import cli as agent
+from devops_audit.checks import run_all_stages
+from devops_audit.remediate import apply_safe_fixes
+from devops_audit.report import FindingStore
+from devops_audit.scanners import _is_likely_placeholder
+from devops_audit.tools import RepoWorkspace
 
 
 def test_entropy_compressibility_filter_drops_repetitive_values() -> None:

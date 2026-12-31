@@ -11,7 +11,7 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-from tools import RepoWorkspace, redact, safe_git_command
+from .tools import RepoWorkspace, redact, safe_git_command
 
 CATEGORIES = {
     "repository_hygiene",

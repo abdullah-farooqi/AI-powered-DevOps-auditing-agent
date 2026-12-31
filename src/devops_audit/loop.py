@@ -9,16 +9,16 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
-from checks import run_all_stages
-from llm import LLMError, chat, create_client
-from prompts import AUDIT_SYSTEM_PROMPT
-from report import (
+from .checks import run_all_stages
+from .llm import LLMError, chat, create_client
+from .prompts import AUDIT_SYSTEM_PROMPT
+from .report import (
     REPORT_TOOL_SCHEMA,
     FindingStore,
     compute_health_score,
     filter_against_baseline,
 )
-from tools import INSPECTION_TOOL_SCHEMAS, RepositoryTools, RepoWorkspace, redact
+from .tools import INSPECTION_TOOL_SCHEMAS, RepositoryTools, RepoWorkspace, redact
 
 FINISH_TOOL_SCHEMA: dict[str, Any] = {
     "name": "finish_audit",
@@ -181,7 +181,7 @@ def run_agent_loop(
 ) -> AuditResult:
     """Run a bounded audit across static, supply-chain, IaC, SAST, and LLM stages."""
     if orchestrate and not offline:
-        from agents import run_multi_agent_audit
+        from .agents import run_multi_agent_audit
 
         return run_multi_agent_audit(
             workspace,

@@ -28,8 +28,8 @@ try:
 except ModuleNotFoundError:  # Python 3.10 compatibility
     tomllib = None  # type: ignore[assignment]
 
-from report import FindingStore
-from tools import _SECRET_PATTERNS, RepoWorkspace, redact, safe_git_command
+from .report import FindingStore
+from .tools import _SECRET_PATTERNS, RepoWorkspace, redact, safe_git_command
 
 OSV_BATCH_URL = "https://api.osv.dev/v1/querybatch"
 OSV_VULN_URL = "https://api.osv.dev/v1/vulns/"

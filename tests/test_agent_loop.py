@@ -2,10 +2,10 @@ from __future__ import annotations
 
 import json
 
-import agent_loop
-from agent_loop import _completion_gaps
-from llm import LLMReply, ToolCall
-from tools import RepoWorkspace
+from devops_audit import loop as agent_loop
+from devops_audit.llm import LLMReply, ToolCall
+from devops_audit.loop import _completion_gaps
+from devops_audit.tools import RepoWorkspace
 
 
 class FakeClient:

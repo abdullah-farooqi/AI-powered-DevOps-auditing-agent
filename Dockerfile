@@ -5,7 +5,7 @@ ENV PIP_NO_CACHE_DIR=1 \
 
 WORKDIR /build
 COPY pyproject.toml README.md requirements.txt ./
-COPY agent.py agent_loop.py agents.py checks.py llm.py main.py prompts.py remediate.py report.py scanners.py tools.py ./
+COPY src ./src
 
 RUN python -m venv /opt/venv \
     && /opt/venv/bin/pip install --upgrade pip \

@@ -5,8 +5,13 @@ from pathlib import Path
 
 import pytest
 
-import tools
-from tools import RepoWorkspace, clone_public_repo, normalize_github_url, redact
+from devops_audit import tools
+from devops_audit.tools import (
+    RepoWorkspace,
+    clone_public_repo,
+    normalize_github_url,
+    redact,
+)
 
 
 def test_list_files_skips_git_and_lists_sizes(workspace: RepoWorkspace) -> None:

@@ -14,7 +14,7 @@ from dotenv import load_dotenv
 from google import genai
 from google.genai import types
 
-from tools import redact
+from .tools import redact
 
 load_dotenv()
 
